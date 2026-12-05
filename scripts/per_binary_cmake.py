@@ -76,6 +76,9 @@ def render_per_binary_cmakelists(
     lines = [
         f"# Automatically generated per-binary CMakeLists.txt for {spec.prog} ({spec.subdir})",
         "cmake_minimum_required(VERSION 3.24)",
+        "if(POLICY CMP0141)",
+        "    cmake_policy(SET CMP0141 NEW)",
+        "endif()",
         "",
         "if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)",
         "    set(_FBSD_STANDALONE_BINARY ON)",
@@ -125,6 +128,7 @@ def render_per_binary_cmakelists(
             '        set(_saved_build_testing "${BUILD_TESTING}")',
             '        set(BUILD_TESTING OFF CACHE BOOL "" FORCE)',
             '        set(AUTO_WIN_MSVC_BUILD_TESTING OFF CACHE BOOL "" FORCE)',
+            '        set(AUTO_WIN_MSVC_UNICODE OFF CACHE BOOL "" FORCE)',
             (
                 "        option(FREEBSD_AUTO_WIN_MSVC_PREFER_LOCAL "
                 '"Use sibling ../auto-win-msvc or ./auto-win-msvc checkout when present" ON)'
@@ -310,6 +314,10 @@ def render_per_binary_cmakelists(
             ),
             'if("c_std_11" IN_LIST CMAKE_C_COMPILE_FEATURES)',
             "    target_compile_features(${_FBSD_TARGET} PRIVATE c_std_11)",
+            (
+                "    set_target_properties(${_FBSD_TARGET} PROPERTIES "
+                "C_STANDARD 11 C_STANDARD_REQUIRED ON)"
+            ),
             "endif()",
         ]
     )
@@ -318,6 +326,10 @@ def render_per_binary_cmakelists(
             [
                 'if(NOT FREEBSD_TARGET_DOS AND "cxx_std_17" IN_LIST CMAKE_CXX_COMPILE_FEATURES)',
                 "    target_compile_features(${_FBSD_TARGET} PRIVATE cxx_std_17)",
+                (
+                    "    set_target_properties(${_FBSD_TARGET} PROPERTIES "
+                    "CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)"
+                ),
                 "endif()",
             ]
         )

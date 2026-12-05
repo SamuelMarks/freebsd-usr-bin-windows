@@ -230,6 +230,7 @@ EXPORTS
 
     if("c_std_11" IN_LIST CMAKE_C_COMPILE_FEATURES)
         target_compile_features(${_TARGET} PRIVATE c_std_11)
+        set_target_properties(${_TARGET} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     endif()
     if(MINGW AND _LIB_TYPE STREQUAL "SHARED")
         target_link_options(${_TARGET} PRIVATE "-Wl,--export-all-symbols")

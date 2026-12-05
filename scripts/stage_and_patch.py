@@ -451,11 +451,17 @@ def sanitized_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, st
     return clean_env
 
 
-def verify_upstream_clean(freebsd_src: Path) -> None:
+def verify_upstream_clean(
+    freebsd_src: Path,
+    pathspecs: Sequence[str] = (),
+) -> None:
     """Verify that ``freebsd_src`` has zero uncommitted edits or untracked files.
 
     Args:
         freebsd_src: Root path of ``../freebsd-src``.
+        pathspecs: Optional ``git status`` pathspecs restricting inspection to
+            specific subtrees or file globs; inspects the entire repository when
+            empty.
 
     Raises:
         FreeBsdPortError: If ``freebsd_src`` does not exist or ``git status --porcelain``
@@ -473,9 +479,12 @@ def verify_upstream_clean(freebsd_src: Path) -> None:
         return
 
     clean_env = sanitized_git_env()
+    git_cmd = ["git", "-C", str(src_root), "status", "--porcelain"]
+    if pathspecs:
+        git_cmd.extend(["--", *pathspecs])
 
     res = subprocess.run(
-        ["git", "-C", str(src_root), "status", "--porcelain"],
+        git_cmd,
         capture_output=True,
         text=True,
         check=False,

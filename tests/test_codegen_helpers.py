@@ -298,6 +298,9 @@ def test_emit_all_codegen_helpers_full_and_minimal(tmp_path: Path) -> None:
     assert "codegen/ncurses/termsort.h" in full_emitted
     assert "codegen/elftoolchain/sys/elf_common.h" in full_emitted
     assert "codegen/elftoolchain/gensrcs/libelf_fsize.c" in full_emitted
+    elftc_staged = full_emitted["codegen/elftoolchain/_elftc.h"].read_text(encoding="utf-8")
+    assert "#define ELFTC_BYTE_ORDER ELFTC_BYTE_ORDER_LITTLE_ENDIAN" in elftc_staged
+    assert "#define ELFTC_HAVE_MMAP 0" in elftc_staged
     assert "codegen/libmd/md5hl.c" in full_emitted
     assert "codegen/libmd/sys/md4.h" in full_emitted
     assert "codegen/libregex/regex.h" in full_emitted
@@ -319,15 +322,30 @@ def test_emit_all_codegen_helpers_full_and_minimal(tmp_path: Path) -> None:
 
 
 def test_find_m4_binary_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Verify ``_find_m4_binary`` across ``PATH``, fallback candidates, and missing binaries.
+    """Verify ``_find_m4_binary`` across ``M4`` env, ``PATH``, candidates, and missing paths.
 
     Args:
         monkeypatch: Pytest monkeypatch fixture.
         tmp_path: Pytest temporary directory fixture.
     """
+    monkeypatch.delenv("M4", raising=False)
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/m4")
     assert _find_m4_binary(candidates=()) == "/usr/bin/m4"
 
+    env_file = tmp_path / "env_m4.exe"
+    env_file.write_text("", encoding="utf-8")
+    monkeypatch.setenv("M4", str(env_file))
+    assert _find_m4_binary(candidates=()) == str(env_file)
+
+    monkeypatch.setenv("M4", "custom-m4")
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/opt/bin/custom-m4" if name == "custom-m4" else None,
+    )
+    assert _find_m4_binary(candidates=()) == "/opt/bin/custom-m4"
+
+    monkeypatch.setenv("M4", str(tmp_path / "nonexistent_env_m4.exe"))
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     missing_m4 = tmp_path / "missing_m4.exe"
     present_m4 = tmp_path / "msys_m4.exe"

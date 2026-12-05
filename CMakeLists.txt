@@ -204,6 +204,7 @@ freebsd_ensure_bootstrap_tools(
 function(_fbsd_configure_c_target _target)
     if("c_std_11" IN_LIST CMAKE_C_COMPILE_FEATURES)
         target_compile_features(${_target} PRIVATE c_std_11)
+        set_target_properties(${_target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     endif()
     target_include_directories(${_target} BEFORE PRIVATE
         "${FREEBSD_GEN_INC}"

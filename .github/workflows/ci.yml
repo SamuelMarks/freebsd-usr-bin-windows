@@ -176,17 +176,38 @@ jobs:
             $m4Cmd.Source
           } elseif (Test-Path "C:\msys64\usr\bin\m4.exe") {
             "C:\msys64\usr\bin\m4.exe"
+          } elseif (Test-Path "${env:ProgramFiles(x86)}\GnuWin32\bin\m4.exe") {
+            "${env:ProgramFiles(x86)}\GnuWin32\bin\m4.exe"
           } elseif (Test-Path "C:\Program Files\Git\usr\bin\m4.exe") {
             "C:\Program Files\Git\usr\bin\m4.exe"
           } else {
-            choco install m4 -y --no-progress
-            (Get-Command m4.exe -ErrorAction Stop).Source
+            $null
           }
+          if (-not $m4Path -and (Test-Path "C:\msys64\usr\bin\pacman.exe")) {
+            & "C:\msys64\usr\bin\pacman.exe" -Sy --noconfirm --needed m4
+            if (Test-Path "C:\msys64\usr\bin\m4.exe") {
+              $m4Path = "C:\msys64\usr\bin\m4.exe"
+            }
+          }
+          if (-not $m4Path) {
+            winget install -e --id GnuWin32.m4 --accept-source-agreements --accept-package-agreements --silent
+            if (Test-Path "${env:ProgramFiles(x86)}\GnuWin32\bin\m4.exe") {
+              $m4Path = "${env:ProgramFiles(x86)}\GnuWin32\bin\m4.exe"
+            } else {
+              $m4Path = (Get-Command m4.exe -ErrorAction Stop).Source
+            }
+          }
+          if (-not (Test-Path $m4Path)) {
+            throw "Host m4.exe binary not found at $m4Path"
+          }
+          echo "M4=$m4Path" >> $env:GITHUB_ENV
+          $env:M4 = $m4Path
           $lexCmd = Get-Command win_flex.exe, flex.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $lexCmd) { throw "Host flex/lex binary not found" }
           Write-Host "Using byacc: $byaccExe"
           Write-Host "Using m4: $m4Path"
           & $byaccExe -V
+          & $m4Path --version | Select-Object -First 1
           & $lexCmd.Source --version | Select-Object -First 1
 
       - name: Setup MSVC (${{ matrix.arch }})
@@ -226,24 +247,35 @@ jobs:
         if: matrix.build_nsis
         shell: pwsh
         run: |
-          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+          $nsisCmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          $nsisDir = if ($nsisCmd) {
+            Split-Path -Parent $nsisCmd.Source
+          } elseif (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") {
+            "${env:ProgramFiles(x86)}\NSIS"
+          } elseif (Test-Path "$env:ProgramFiles\NSIS\makensis.exe") {
+            "$env:ProgramFiles\NSIS"
+          } else {
             choco install nsis -y --no-progress
+            if (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") { "${env:ProgramFiles(x86)}\NSIS" } else { "$env:ProgramFiles\NSIS" }
           }
-          $nsisPath = if (Test-Path "${env:ProgramFiles(x86)}\NSIS") { "${env:ProgramFiles(x86)}\NSIS" } else { "$env:ProgramFiles\NSIS" }
-          if (Test-Path "$nsisPath\makensis.exe") {
-            echo "$nsisPath" >> $env:GITHUB_PATH
-            & "$nsisPath\makensis.exe" /VERSION
+          if (Test-Path "$nsisDir\makensis.exe") {
+            echo "$nsisDir" >> $env:GITHUB_PATH
+            & "$nsisDir\makensis.exe" /VERSION
           }
 
       - name: Install WiX Toolset
         shell: pwsh
         run: |
-          if (-not ($env:WIX -and (Test-Path "$env:WIX\bin\candle.exe")) -and -not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
-            choco install wixtoolset -y --no-progress
-          }
-          $wixBin = if ($env:WIX -and (Test-Path "$env:WIX\bin\candle.exe")) {
-            "$env:WIX\bin"
+          $candleCmd = Get-Command candle.exe -ErrorAction SilentlyContinue
+          $preinstalledCandle = Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset*\bin\candle.exe", "$env:ProgramFiles\WiX Toolset*\bin\candle.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $wixBin = if ($candleCmd) {
+            Split-Path -Parent $candleCmd.Source
+          } elseif ($env:WIX -and (Test-Path (Join-Path $env:WIX "bin\candle.exe"))) {
+            Join-Path $env:WIX "bin"
+          } elseif ($preinstalledCandle) {
+            $preinstalledCandle.DirectoryName
           } else {
+            choco install wixtoolset -y --no-progress
             (Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset*\bin\candle.exe", "$env:ProgramFiles\WiX Toolset*\bin\candle.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).DirectoryName
           }
           if ($wixBin) {

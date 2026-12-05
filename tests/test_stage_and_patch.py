@@ -434,6 +434,47 @@ def test_stage_patched_sources_and_verify_upstream_clean(
         verify_upstream_clean(src_root)
     assert exc_git_err.value.code is ErrorCode.UPSTREAM_TREE_DIRTY
 
+    captured_cmds: list[list[str]] = []
+
+    def fake_git_pathspec(
+        cmd: list[str],
+        *,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Record ``git status`` command arguments and return clean status.
+
+        Args:
+            cmd: Command argument vector.
+            capture_output: Ignored subprocess flag.
+            text: Ignored subprocess flag.
+            check: Ignored subprocess flag.
+            env: Sanitized environment dictionary.
+
+        Returns:
+            CompletedProcess with exit code 0 and empty output.
+        """
+        _ = (capture_output, text, check, env)
+        captured_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(args=list(cmd), returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_git_pathspec)
+    verify_upstream_clean(src_root, pathspecs=("usr.bin", ":(glob)**/*.c"))
+    assert captured_cmds == [
+        [
+            "git",
+            "-C",
+            str(src_root.resolve()),
+            "status",
+            "--porcelain",
+            "--",
+            "usr.bin",
+            ":(glob)**/*.c",
+        ]
+    ]
+
 
 def test_real_upstream_freebsd_src_is_clean(
     tmp_path: Path,
@@ -447,6 +488,21 @@ def test_real_upstream_freebsd_src_is_clean(
     """
     repo_root = Path(__file__).resolve().parent.parent
     monkeypatch.setenv("GIT_INDEX_FILE", str(repo_root / ".git" / "index"))
+    port_pathspecs = (
+        "usr.bin",
+        "usr.sbin",
+        "bin",
+        "lib",
+        "libexec",
+        "include",
+        "contrib",
+        "gnu",
+        "sys/sys",
+        "sys/contrib/zlib",
+        "sys/contrib/zstd",
+        ":(glob)**/*.c",
+        ":(glob)**/*.h",
+    )
     candidates = (
         tmp_path,
         tmp_path / "nonexistent_dir",
@@ -456,6 +512,6 @@ def test_real_upstream_freebsd_src_is_clean(
     checked = 0
     for cand in candidates:
         if cand.is_dir():
-            verify_upstream_clean(cand)
+            verify_upstream_clean(cand, pathspecs=port_pathspecs)
             checked += 1
     assert checked >= 1

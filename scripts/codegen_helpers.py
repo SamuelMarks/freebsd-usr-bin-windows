@@ -16,6 +16,7 @@ repository working tree:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -220,6 +221,7 @@ def generate_ncurses_headers(caps_path: Path | None, out_dir: Path) -> dict[str,
 
 WINDOWS_M4_CANDIDATES: tuple[Path, ...] = (
     Path("C:/msys64/usr/bin/m4.exe"),
+    Path("C:/Program Files (x86)/GnuWin32/bin/m4.exe"),
     Path("C:/Program Files/Git/usr/bin/m4.exe"),
     Path("C:/ProgramData/chocolatey/bin/m4.exe"),
     Path("C:/ProgramData/chocolatey/lib/winflexbison3/tools/m4.exe"),
@@ -232,12 +234,21 @@ def _find_m4_binary(
     """Locate a host ``m4`` macro processor executable if installed.
 
     Args:
-        candidates: Fallback executable paths probed when ``m4`` / ``gm4`` is
-            not present on ``PATH`` (e.g. MSYS2, Git for Windows, Chocolatey).
+        candidates: Fallback executable paths probed when ``M4`` and
+            ``m4`` / ``gm4`` on ``PATH`` are unavailable (e.g. MSYS2,
+            GnuWin32, Git for Windows, Chocolatey).
 
     Returns:
         Path to ``m4`` / ``gm4``, or ``None`` if unavailable.
     """
+    env_m4 = os.environ.get("M4", "").strip()
+    if env_m4:
+        env_path = Path(env_m4)
+        if env_path.is_file():
+            return str(env_path)
+        env_which = shutil.which(env_m4)
+        if env_which is not None:
+            return env_which
     found = shutil.which("m4") or shutil.which("gm4")
     if found is not None:
         return found
@@ -309,9 +320,35 @@ def generate_elftc_artifacts(freebsd_src: Path, out_dir: Path) -> dict[str, Path
             elftc_common_hdr.read_text(encoding="utf-8", errors="ignore"),
             flags=re.MULTILINE,
         )
-        elftc_txt += (
-            f"{LF}#ifndef ELFTC_VCSID{LF}#define ELFTC_VCSID(id){LF}#endif{LF}"
-            f"#ifndef ELFTC_GETPROGNAME{LF}#define ELFTC_GETPROGNAME() getprogname(){LF}#endif{LF}"
+        elftc_txt += LF.join(
+            [
+                "",
+                "#ifndef ELFTC_VCSID",
+                "#define ELFTC_VCSID(id)",
+                "#endif",
+                "#ifndef ELFTC_GETPROGNAME",
+                "#define ELFTC_GETPROGNAME() getprogname()",
+                "#endif",
+                "#ifndef ELFTC_BYTE_ORDER_LITTLE_ENDIAN",
+                "#define ELFTC_BYTE_ORDER_LITTLE_ENDIAN 1234",
+                "#endif",
+                "#ifndef ELFTC_BYTE_ORDER_BIG_ENDIAN",
+                "#define ELFTC_BYTE_ORDER_BIG_ENDIAN 4321",
+                "#endif",
+                "#ifndef ELFTC_BYTE_ORDER",
+                "#define ELFTC_BYTE_ORDER ELFTC_BYTE_ORDER_LITTLE_ENDIAN",
+                "#endif",
+                "#ifndef ELFTC_HAVE_MMAP",
+                "#define ELFTC_HAVE_MMAP 0",
+                "#endif",
+                "#ifndef ELFTC_HAVE_STRMODE",
+                "#define ELFTC_HAVE_STRMODE 1",
+                "#endif",
+                "#ifndef roundup2",
+                "#define roundup2(x, y) (((x)+((y)-1))&(~((y)-1)))",
+                "#endif",
+                "",
+            ]
         )
         elftc_dst = (out_dir / "_elftc.h").resolve()
         write_text_if_changed(elftc_dst, elftc_txt)

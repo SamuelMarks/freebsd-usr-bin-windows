@@ -77,8 +77,16 @@ def test_render_per_binary_cmakelists_variants_and_errors(tmp_path: Path) -> Non
     assert 'set(FREEBSD_GEN_INC "' in text
     assert "$<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS _CRT_RAND_S>" in text
     assert "$<$<BOOL:${MSVC}>:_CRT_RAND_S>" in text
+    assert "cmake_policy(SET CMP0141 NEW)" in text
+    assert 'set(AUTO_WIN_MSVC_UNICODE OFF CACHE BOOL "" FORCE)' in text
     assert "target_compile_features(${_FBSD_TARGET} PRIVATE c_std_11)" in text
+    assert (
+        "set_target_properties(${_FBSD_TARGET} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)"
+    ) in text
     assert "target_compile_features(${_FBSD_TARGET} PRIVATE cxx_std_17)" in text
+    assert (
+        "set_target_properties(${_FBSD_TARGET} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)"
+    ) in text
     assert "/Zc:__cplusplus" in text
     assert "add_compile_definitions(" not in text
     assert 'set(BUILD_TESTING OFF CACHE BOOL "" FORCE)' in text
@@ -496,8 +504,11 @@ def test_repository_cmake_files_forbid_globals(tmp_path: Path) -> None:
         assert forbidden_global_re.search(content) is None, f"Global directive in {cm_path}"
 
     root_text = (repo_root / "CMakeLists.txt").read_text(encoding="utf-8")
+    s3_text = (repo_root / "cmake" / "FreeBsdInternalLibs.cmake").read_text(encoding="utf-8")
     assert "target_sources(" in root_text
     assert "target_compile_features(" in root_text
+    assert "C_STANDARD 11 C_STANDARD_REQUIRED ON" in root_text
+    assert "C_STANDARD 11 C_STANDARD_REQUIRED ON" in s3_text
     assert "target_include_directories(" in root_text
     assert "target_compile_definitions(" in root_text
     assert "target_compile_options(" in root_text
