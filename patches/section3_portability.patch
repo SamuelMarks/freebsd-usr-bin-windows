@@ -607,6 +607,18 @@
  				  _hostname, sizeof(_hostname) - 1, NULL, 0,
  				  NI_NAMEREQD);
  	if (gni_err != 0)
+@@ -2857,7 +2857,11 @@
+ static int
+ sourceroute(struct addrinfo *ai, char *arg, unsigned char **cpp, int *lenp, int *protop, int *optp)
+ {
++#ifdef _MSC_VER
++	__declspec(align(8)) static char buf[1024];	/*XXX*/
++#else
+ 	static char buf[1024] __aligned(sizeof(void *));	/*XXX*/
++#endif
+ 	unsigned char *cp, *cp2, *lsrp, *ep;
+ 	struct sockaddr_in *_sin;
+ #ifdef INET6
 --- a/libexec/tftpd/tftp-io.c
 +++ b/libexec/tftpd/tftp-io.c
 @@ -104,5 +104,5 @@
@@ -1292,5 +1304,65 @@
 +#if defined(YYDEBUG) && YYDEBUG
  extern int yydebug = 1;
  #endif
+ 
+--- a/usr.bin/dtc/dtc.cc
++++ b/usr.bin/dtc/dtc.cc
+@@ -32,7 +32,6 @@
+ 
+ #include <sys/resource.h>
+ #include <fcntl.h>
+-#include <libgen.h>
+ #include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+--- a/usr.bin/dtc/fdt.cc
++++ b/usr.bin/dtc/fdt.cc
+@@ -42,7 +42,6 @@
+ #include <ctype.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
+-#include <libgen.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+--- a/usr.bin/dtc/string.cc
++++ b/usr.bin/dtc/string.cc
+@@ -36,9 +36,21 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <ctype.h>
+-#include <libgen.h>
+ 
+ #include "util.hh"
++#include <libgen.h>
++#ifdef dirname
++static char *dtc_c_dirname(char *p) { return dirname(p); }
++#undef dirname
++#else
++static char *dtc_c_dirname(char *p) { return ::dirname(p); }
++#endif
++#ifdef basename
++static char *dtc_c_basename(char *p) { return basename(p); }
++#undef basename
++#else
++static char *dtc_c_basename(char *p) { return ::basename(p); }
++#endif
+ 
+ using std::string;
+ 
+@@ -139,12 +151,12 @@
+ 
+ string dirname(const string &s)
+ {
+-	return dirbasename(::dirname, s);
++	return dirbasename(dtc_c_dirname, s);
+ }
+ 
+ string basename(const string &s)
+ {
+-	return dirbasename(::basename, s);
++	return dirbasename(dtc_c_basename, s);
+ }
+ } // namespace dtc
  
 

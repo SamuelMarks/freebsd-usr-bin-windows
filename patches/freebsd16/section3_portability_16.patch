@@ -104,3 +104,69 @@
 +#endif
  	SLIST_FOREACH(ign, &ignores, next) {
  		if (fnmatch(ign->mask, ent->fts_name, 0) != FNM_NOMATCH)
+--- a/usr.bin/diff/diffreg_new.c
++++ b/usr.bin/diff/diffreg_new.c
+@@ -62,8 +62,7 @@
+ 	.fallback_algo = &patience,
+ };
+ 
+-static const struct diff_algo_config myers_then_myers_divide =
+-	(struct diff_algo_config){
++static const struct diff_algo_config myers_then_myers_divide = {
+ 	.impl = diff_algo_myers,
+ 	.permitted_state_size = 1024 * 1024 * sizeof(int),
+ 	.fallback_algo = &myers_divide,
+--- a/contrib/pkgconf/libpkgconf/libpkgconf.h
++++ b/contrib/pkgconf/libpkgconf/libpkgconf.h
+@@ -132,9 +132,17 @@
+ 	PKGCONF_BYTECODE_OP_SYSROOT = 3,
+ };
+ 
++#ifdef __WATCOMC__
++#pragma pack(push, 1)
++typedef struct pkgconf_bytecode_op_ {
++#else
+ typedef PKGCONF_PACKED_STRUCT(pkgconf_bytecode_op_) {
++#endif
+ 	enum pkgconf_bytecode_op tag;
+ 	uint32_t size;
+ 	char data[];
+ } pkgconf_bytecode_op_t;
++#ifdef __WATCOMC__
++#pragma pack(pop)
++#endif
+ 
+@@ -736,5 +744,18 @@
+ #define PKGCONF_BUFFER_INITIALIZER { NULL, NULL }
++#ifdef __WATCOMC__
++static inline const pkgconf_buffer_t *
++pkgconf_watcom_buf_from_str(const char *str)
++{
++	static pkgconf_buffer_t tmp;
++	tmp.base = (char *)str;
++	tmp.end = (char *)((str != NULL) ? &str[strlen(str)] : str);
++	return &tmp;
++}
++#define PKGCONF_BUFFER_FROM_STR(str) pkgconf_watcom_buf_from_str(str)
++#define PKGCONF_BUFFER_FROM_STR_NONNULL(str) pkgconf_watcom_buf_from_str(str)
++#else
+ #define PKGCONF_BUFFER_FROM_STR(str) &(const pkgconf_buffer_t){ .base = str, .end = ((str) ? &(str)[strlen(str)] : (str)) }
+ #define PKGCONF_BUFFER_FROM_STR_NONNULL(str) &(const pkgconf_buffer_t){ .base = str, .end = &(str)[strlen(str)] }
++#endif
+ 
+ /*
+--- a/contrib/pkgconf/libpkgconf/variable.c
++++ b/contrib/pkgconf/libpkgconf/variable.c
+@@ -169,8 +169,8 @@
+ 	pkgconf_variable_t *v;
+ 
+-	pkgconf_bytecode_eval_ctx_t ctx = {
+-		.client = client,
+-		.vars = vars,
+-	};
++	pkgconf_bytecode_eval_ctx_t ctx;
++	memset(&ctx, 0, sizeof(ctx));
++	ctx.client = client;
++	ctx.vars = vars;
+ 
+ 	v = pkgconf_bytecode_eval_lookup_var(&ctx, varname, strlen(varname));

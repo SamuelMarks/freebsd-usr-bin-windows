@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import runpy
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -665,3 +666,83 @@ def test_stage_and_audit_synthetic_and_real_tree(
     )
     assert spec.prog == bspec.prog
     assert stage_build_time_generated_files(empty_src, tmp_path / "empty_gen")
+
+
+def test_windows_backslash_duplicate_source_filtering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``chpass`` and ``mandoc`` exclude duplicate sources with Windows backslashes.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    import scripts.parse_freebsd_usr_bin as parser_mod
+
+    win_pw = f"D:{BS}a{BS}freebsd-src{BS}lib{BS}libc{BS}gen{BS}pw_scan.c"
+    win_ch = f"D:{BS}a{BS}freebsd-src{BS}usr.bin{BS}chpass{BS}chpass.c"
+    win_rc = f"D:{BS}a{BS}freebsd-src{BS}contrib{BS}mandoc{BS}compat_recallocarray.c"
+    win_md = f"D:{BS}a{BS}freebsd-src{BS}contrib{BS}mandoc{BS}main.c"
+
+    assert parser_mod._source_basename(win_pw) == "pw_scan.c"
+    assert parser_mod._source_basename("/usr/src/lib/libc/gen/pw_scan.c") == "pw_scan.c"
+    assert parser_mod._source_basename("bare.c") == "bare.c"
+
+    srctop = tmp_path / "fbsd_win"
+    chpass_dir = srctop / "usr.bin" / "chpass"
+    mandoc_dir = srctop / "usr.bin" / "mandoc"
+    chpass_dir.mkdir(parents=True)
+    mandoc_dir.mkdir(parents=True)
+    (chpass_dir / "Makefile").write_text(
+        f"PROG= chpass{NL}SRCS= chpass.c pw_scan.c{NL}LIBADD= pkgconf{NL}",
+        encoding="utf-8",
+    )
+    (mandoc_dir / "Makefile").write_text(
+        f"PROG= mandoc{NL}SRCS= main.c compat_recallocarray.c{NL}LIBADD= pkgconf{NL}",
+        encoding="utf-8",
+    )
+
+    def _fake_resolve(
+        raw_srcs: Sequence[str],
+        search_paths: Sequence[Path],
+        gen_dir: Path | None,
+        *,
+        is_cxx: bool = False,
+        staged_map: Mapping[Path, Path] | None = None,
+    ) -> list[str]:
+        """Return Windows-formatted source paths for ``chpass`` and ``mandoc``.
+
+        Args:
+            raw_srcs: Raw Makefile source tokens.
+            search_paths: Search directories (unused in stub).
+            gen_dir: Generated directory (unused in stub).
+            is_cxx: C++ flag (unused in stub).
+            staged_map: Staged source mapping (unused in stub).
+
+        Returns:
+            List of simulated Windows drive-letter source paths.
+        """
+        _ = (raw_srcs, search_paths, gen_dir, is_cxx, staged_map)
+        return [win_ch, win_pw, win_md, win_rc]
+
+    monkeypatch.setattr(parser_mod, "resolve_sources_for_prog", _fake_resolve)
+
+    chpass_specs = parser_mod._parse_single_makefile_dir(
+        chpass_dir,
+        "chpass",
+        srctop,
+        tmp_path / "gen",
+    )
+    assert chpass_specs[0].sources == (win_ch, win_md, win_rc)
+
+    staged_pkg = tmp_path / "gen" / "staged_src" / "contrib" / "pkgconf"
+    staged_pkg.mkdir(parents=True)
+    mandoc_specs = parser_mod._parse_single_makefile_dir(
+        mandoc_dir,
+        "mandoc",
+        srctop,
+        tmp_path / "gen",
+    )
+    assert mandoc_specs[0].sources == (win_ch, win_pw, win_md)
+    assert str(staged_pkg.resolve()) in mandoc_specs[0].include_dirs

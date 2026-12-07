@@ -1055,6 +1055,18 @@ def _split_resolved_sources(
     return tuple(c_srcs), tuple(y_srcs), tuple(l_srcs)
 
 
+def _source_basename(path_str: str) -> str:
+    """Return the terminal filename of ``path_str`` across POSIX and Windows separators.
+
+    Args:
+        path_str: Resolved source file path using forward-slash or backslash separators.
+
+    Returns:
+        Terminal filename component without leading directory segments.
+    """
+    return path_str.replace(BS, "/").rsplit("/", 1)[-1]
+
+
 def _parse_single_makefile_dir(
     curdir: Path,
     rel_subdir: str,
@@ -1244,6 +1256,10 @@ def _parse_single_makefile_dir(
             inc_dirs.insert(0, str(cg_base / "libfetch"))
         if "fbsd_libxo" in s3_targets:
             inc_dirs.insert(0, str((generated_dir / "include" / "libxo").resolve()))
+        if "fbsd_libpkgconf" in s3_targets:
+            staged_pkgconf = (generated_dir / "staged_src" / "contrib" / "pkgconf").resolve()
+            if staged_pkgconf.is_dir():
+                inc_dirs.insert(0, str(staged_pkgconf))
         if "fbsd_libldns" in s3_targets:
             inc_dirs.insert(0, str(cg_base / "ldns" / "ldns"))
             inc_dirs.insert(0, str(cg_base / "ldns"))
@@ -1263,9 +1279,9 @@ def _parse_single_makefile_dir(
                 c_srcs = tuple(dict.fromkeys([*c_srcs, str(libmt_c)]))
             s3_targets = tuple(dict.fromkeys([*s3_targets, "fbsd_libbsdxml", "fbsd_libsbuf"]))
         if prog_name == "chpass":
-            c_srcs = tuple(s for s in c_srcs if not s.endswith("/pw_scan.c"))
+            c_srcs = tuple(s for s in c_srcs if _source_basename(s) != "pw_scan.c")
         if prog_name == "mandoc":
-            c_srcs = tuple(s for s in c_srcs if not s.endswith("/compat_recallocarray.c"))
+            c_srcs = tuple(s for s in c_srcs if _source_basename(s) != "compat_recallocarray.c")
         if prog_name == "vacation":
             vac_dir = cg_base / "vacation"
             vac_sm_c = (vac_dir / "fbsd_vacation_sm.c").resolve()
