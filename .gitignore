@@ -5,6 +5,7 @@ freebsd_upstream/
 
 # Build and Output Directories
 build*/
+TODO_PLAN.md
 _CPack_Packages/
 *.msi
 *.zip

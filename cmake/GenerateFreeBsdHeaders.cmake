@@ -475,6 +475,11 @@ void xo_warnc(int code, const char *fmt, ...);
 
     set(_preinclude_h [=[#ifndef FREEBSD_COMPAT_PREINCLUDE_H_
 #define FREEBSD_COMPAT_PREINCLUDE_H_
+#ifdef __cplusplus
+#ifndef AUTO_WIN_MSVC_NO_SOCKET_MACROS
+#define AUTO_WIN_MSVC_NO_SOCKET_MACROS 1
+#endif
+#endif
 #if defined(__WATCOMC__) && !defined(STANDALONE_SMALL)
 #define STANDALONE_SMALL 1
 #endif
@@ -800,6 +805,9 @@ static __inline int fbsd_ctzll_compat(unsigned long long v) {
 #endif
 #ifdef IN
 #undef IN
+#endif
+#if !defined(__FreeBSD__) && !defined(__APPLE__) && defined(BSD4_4)
+#undef BSD4_4
 #endif
 #include <sys/sysctl.h>
 #endif
@@ -1143,6 +1151,12 @@ struct _nls_msg_hdr {
 #endif
 #endif
 #if !defined(__FreeBSD__)
+#ifndef st_bsdflags
+#define st_bsdflags st_flags
+#endif
+#ifndef SFBSD_MNTPOINT
+#define SFBSD_MNTPOINT 0x00000001U
+#endif
 struct mac;
 struct setcred {
     uid_t sc_uid;
@@ -1460,6 +1474,10 @@ struct ip6_rthdr {
 };
 #endif
 #define logout telnet_logout
+#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__)
+extern char fbsd_telnet_ttytype[];
+#define ttytype fbsd_telnet_ttytype
+#endif
 #endif
 #ifdef FBSD_NVI_BUILD
 #if defined(__APPLE__)
@@ -1548,6 +1566,12 @@ static const char *const rlimit_ident[@_fbsd_rlim_nlimits@] = {
 #include <grp.h>
 #include <pwd.h>
 #define group mail_group
+#if defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__)
+#include <signal.h>
+#include <sys/wait.h>
+#undef pid_t
+#define pid_t int
+#endif
 #endif
 
 #include <ctype.h>
@@ -1555,6 +1579,47 @@ static const char *const rlimit_ident[@_fbsd_rlim_nlimits@] = {
 #include <inttypes.h>
 #include <time.h>
 #include <wctype.h>
+#if defined(FBSD_TR_BUILD) && (defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__))
+#include <wchar.h>
+static __inline int fbsd_tr_getwchar(void) {
+    wint_t wc = getwchar();
+    return (wc == WEOF) ? (-1) : (int)(unsigned int)wc;
+}
+#undef wint_t
+#define wint_t int
+#undef WEOF
+#define WEOF (-1)
+#undef getwchar
+#define getwchar fbsd_tr_getwchar
+#endif
+#if defined(FBSD_LOCALE_BUILD) && (defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__))
+#define int_p_cs_precedes p_cs_precedes
+#define int_n_cs_precedes n_cs_precedes
+#define int_p_sep_by_space p_sep_by_space
+#define int_n_sep_by_space n_sep_by_space
+#define int_p_sign_posn p_sign_posn
+#define int_n_sign_posn n_sign_posn
+#endif
+#if defined(FBSD_MKIMG_BUILD) && (defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__))
+struct mkimg_uuid;
+void osdep_uuidgen(void *);
+static __inline void fbsd_mkimg_static_uuidgen(struct mkimg_uuid *u) {
+    osdep_uuidgen((void *)u);
+}
+#define osdep_uuidgen fbsd_mkimg_static_uuidgen
+#endif
+#if defined(FBSD_BSDIFF_BUILD) && (defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__))
+#ifndef SAIDX64_T
+#define SAIDX64_T
+typedef off_t saidx64_t;
+#endif
+#endif
+#if defined(FBSD_RPCINFO_BUILD) && !defined(__FreeBSD__)
+#include <rpc/rpc.h>
+#undef rpc_broadcast
+#define rpc_broadcast(prog, vers, proc, xargs, argsp, xresults, resultsp, eachresult, nettype) \
+    (rpc_broadcast)((prog), (vers), (proc), (xargs), (argsp), (xresults), (resultsp), (resultproc_t)(void *)(eachresult), (nettype))
+#endif
 #if defined(_MSC_VER)
 #ifndef isascii
 #define isascii __isascii
@@ -2362,6 +2427,31 @@ static __inline int inet6_rth_add(void *bp, const void *addr) { (void)bp; (void)
 #define TIOCM_DSR 0x0100
 #endif
 #if defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__)
+#include <wchar.h>
+static __inline size_t fbsd_wcsftime_compat(
+    wchar_t *wcs,
+    size_t maxsize,
+    const wchar_t *format,
+    const struct tm *timeptr)
+{
+    wchar_t clean_fmt[256];
+    size_t si = 0;
+    size_t di = 0;
+    if (format == NULL) return 0;
+    while (format[si] != 0 && di + 2 < sizeof(clean_fmt) / sizeof(clean_fmt[0])) {
+        if (format[si] == (wchar_t)'%' && (format[si + 1] == (wchar_t)'O' || format[si + 1] == (wchar_t)'E') && format[si + 2] != 0) {
+            clean_fmt[di++] = (wchar_t)'%';
+            clean_fmt[di++] = format[si + 2];
+            si += 3;
+        } else {
+            clean_fmt[di++] = format[si++];
+        }
+    }
+    clean_fmt[di] = 0;
+    return wcsftime(wcs, maxsize, clean_fmt, timeptr);
+}
+#undef wcsftime
+#define wcsftime fbsd_wcsftime_compat
 static __inline void setbuffer(FILE *f, char *b, size_t s) {
     setvbuf(f, b, b ? _IOFBF : _IONBF, s);
 }
@@ -2370,6 +2460,7 @@ static __inline int cfsetspeed(void *t, unsigned int spd) { (void)t; (void)spd; 
 #include <locale.h>
 #include <wchar.h>
 #include <wctype.h>
+#define priority fbsd_localedef_priority
 #undef wchar_t
 #define wchar_t int32_t
 static __inline size_t fbsd_ucs4_len(const int32_t *s) {
@@ -2381,18 +2472,30 @@ static __inline int fbsd_ucs4_cmp(const int32_t *a, const int32_t *b) {
     while (*a && *a == *b) { a++; b++; }
     return (*a > *b) - (*a < *b);
 }
-static __inline int32_t *fbsd_ucs4_dup(const int32_t *s) {
-    size_t n = fbsd_ucs4_len(s);
-    int32_t *r = (int32_t *)calloc(n + 1, sizeof(int32_t));
-    if (r && n) memcpy(r, s, n * sizeof(int32_t));
-    return r;
+static __inline int32_t *fbsd_ucs4_dup_any(const void *s, size_t elem_sz) {
+    size_t n = 0;
+    size_t i;
+    int32_t *r;
+    if (s == NULL) return NULL;
+    if (elem_sz == sizeof(uint16_t)) {
+        const uint16_t *u16 = (const uint16_t *)s;
+        while (u16[n] != 0) n++;
+        r = (int32_t *)calloc(n + 1, sizeof(int32_t));
+        if (r) {
+            for (i = 0; i < n; ++i) r[i] = (int32_t)u16[i];
+        }
+        return r;
+    }
+    return (int32_t *)((n = fbsd_ucs4_len((const int32_t *)s)),
+        (r = (int32_t *)calloc(n + 1, sizeof(int32_t))),
+        (r && n ? memcpy(r, s, n * sizeof(int32_t)) : r), r);
 }
 #undef wcslen
 #define wcslen fbsd_ucs4_len
 #undef wcscmp
 #define wcscmp fbsd_ucs4_cmp
 #undef wcsdup
-#define wcsdup fbsd_ucs4_dup
+#define wcsdup(s) fbsd_ucs4_dup_any((const void *)(s), sizeof(*(s)))
 #endif
 #endif
 static __inline int getloadavg(double loadavg[], int nelem) {
@@ -2418,6 +2521,10 @@ static __inline int fbsd_getsockopt_compat(SOCKET s, int level, int optname, voi
 #ifdef s_addr
 #undef s_addr
 #endif
+#endif
+#if defined(_MSC_VER) && defined(FBSD_CLI_REDEF_MODE_T)
+#include <sys/stat.h>
+#define mode_t fbsd_cli_mode_t
 #endif
 #endif
 static __inline void *gethostbyname2(const char *name, int af) {
@@ -2463,6 +2570,7 @@ static __inline time_t fbsd_timegm_compat(struct tm *tm) {
 #ifndef timegm
 #define timegm fbsd_timegm_compat
 #endif
+#if !defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__)
 char *strptime(const char *buf, const char *fmt, struct tm *tm);
 static __inline char *fbsd_strptime_l_compat(const char *buf, const char *fmt, struct tm *tm, void *loc) {
     (void)loc;
@@ -2470,6 +2578,15 @@ static __inline char *fbsd_strptime_l_compat(const char *buf, const char *fmt, s
 }
 #ifndef strptime_l
 #define strptime_l fbsd_strptime_l_compat
+#endif
+#elif !defined(__cplusplus)
+static __inline char *fbsd_strptime_l_compat(const char *buf, const char *fmt, struct tm *tm, void *loc) {
+    (void)loc;
+    return strptime(buf, fmt, tm);
+}
+#ifndef strptime_l
+#define strptime_l fbsd_strptime_l_compat
+#endif
 #endif
 static __inline size_t fbsd_strftime_l_compat(char *s, size_t maxsize, const char *fmt, const struct tm *tm, void *loc) {
     (void)loc;
@@ -2551,11 +2668,13 @@ static __inline int openpty(int *amaster, int *aslave, char *name, void *termp, 
     return -1;
 }
 static __inline int login_tty(int fd) { (void)fd; errno = ENOSYS; return -1; }
+#ifndef open_memstream
 static __inline FILE *open_memstream(char **bufp, size_t *sizep) {
     if (bufp) *bufp = (char *)calloc(1, 1);
     if (sizep) *sizep = 0;
     return tmpfile();
 }
+#endif
 #endif
 
 #ifdef __cplusplus
@@ -2566,6 +2685,32 @@ static __inline FILE *open_memstream(char **bufp, size_t *sizep) {
     string(CONFIGURE "${_preinclude_h}" _preinclude_h @ONLY)
     set(_preinclude_path "${ARG_INC_DIR}/freebsd_compat_preinclude.h")
     freebsd_write_var_if_different("${_preinclude_path}" _preinclude_h)
+
+    set(_cxx_preinclude_h [=[#ifndef FREEBSD_CXX_COMPAT_PREINCLUDE_H_
+#define FREEBSD_CXX_COMPAT_PREINCLUDE_H_
+#ifdef __cplusplus
+#include <libgen.h>
+#if defined(_MSC_VER)
+extern "C" {
+__declspec(noreturn) void err(int eval, const char *fmt, ...);
+__declspec(noreturn) void errc(int eval, int code, const char *fmt, ...);
+__declspec(noreturn) void errx(int eval, const char *fmt, ...);
+}
+#endif
+#if defined(dirname)
+static inline char *fbsd_cxx_dirname(char *path) { return dirname(path); }
+#undef dirname
+inline char *dirname(char *path) { return fbsd_cxx_dirname(path); }
+#endif
+#if defined(basename)
+static inline char *fbsd_cxx_basename(char *path) { return basename(path); }
+#undef basename
+inline char *basename(char *path) { return fbsd_cxx_basename(path); }
+#endif
+#endif
+#endif
+]=])
+    freebsd_write_var_if_different("${ARG_INC_DIR}/freebsd_cxx_compat_preinclude.h" _cxx_preinclude_h)
 
     file(MAKE_DIRECTORY "${ARG_INC_DIR}/arpa")
     file(MAKE_DIRECTORY "${ARG_INC_DIR}/bits")
@@ -3779,6 +3924,16 @@ const char *_PathLocale = "/usr/share/locale";
 
 #if defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__)
 const char *__progname = "freebsd-usr-bin";
+char fbsd_telnet_ttytype[128] = "xterm-256color";
+int fbsd_compat_openpam_debug = 0;
+const char *fbsd_compat_pam_item_name[14] = {
+    "NONE", "PAM_SERVICE", "PAM_USER", "PAM_TTY", "PAM_RHOST",
+    "PAM_CONV", "PAM_AUTHTOK", "PAM_OLDAUTHTOK", "PAM_RUSER",
+    "PAM_USER_PROMPT", "PAM_REPOSITORY", "PAM_AUTHTOK_PROMPT",
+    "PAM_OLDAUTHTOK_PROMPT", "PAM_HOST"
+};
+int (*fbsd_compat_ypresp_allfn)(unsigned long, char *, int, char *, int, void *) = NULL;
+void *fbsd_compat_ypresp_data = NULL;
 
 void osdep_uuidgen(void *uuid_ptr) {
     unsigned char *b = (unsigned char *)uuid_ptr;
@@ -3875,9 +4030,6 @@ function(freebsd_transform_applet_source INPUT_VAR APPLET_ID OUTPUT_VAR)
         set(_text "#ifdef _WIN32${_FBSD_NL}#undef INPUT${_FBSD_NL}#define INPUT fbsd_join_INPUT${_FBSD_NL}#endif${_FBSD_NL}${_text}")
     elseif("${APPLET_ID}" STREQUAL "tr")
         set(_text "#ifdef _WIN32${_FBSD_NL}#undef DELETE${_FBSD_NL}#endif${_FBSD_NL}${_text}")
-    elseif("${APPLET_ID}" STREQUAL "tee")
-        string(REPLACE "sun.sun_len = SUN_LEN(&sun);" "#if defined(__FreeBSD__) || defined(__APPLE__)${_FBSD_NL}sun.sun_len = SUN_LEN(&sun);${_FBSD_NL}#endif" _text "${_text}")
-        string(REPLACE "connect(fd, (const struct sockaddr *)&sun, sun.sun_len)" "connect(fd, (const struct sockaddr *)&sun, (socklen_t)sizeof(sun))" _text "${_text}")
     endif()
 
     set(${OUTPUT_VAR} "${_text}" PARENT_SCOPE)
@@ -4248,24 +4400,21 @@ function(freebsd_generate_all)
 
     find_program(_FBSD_PY3 NAMES "${Python3_EXECUTABLE}" python3 python)
     if(_FBSD_PY3 AND EXISTS "${_repo_root}/scripts/parse_freebsd_usr_bin.py")
-        set(_patch_args "")
-        if(EXISTS "${_src_abs}/contrib/bsddialog/lib/menubox.c" AND EXISTS "${_repo_root}/patches")
-            list(APPEND _patch_args --patches-dir "${_repo_root}/patches")
-        endif()
+        set(_parse_extra_args "")
         if(FREEBSD_USR_BIN_BUILD_CLANG)
-            list(APPEND _patch_args --build-clang)
+            list(APPEND _parse_extra_args --build-clang)
         endif()
         if(FREEBSD_USR_BIN_BUILD_OFED)
-            list(APPEND _patch_args --build-ofed)
+            list(APPEND _parse_extra_args --build-ofed)
         endif()
         if(FREEBSD_USR_BIN_BUILD_KYUA)
-            list(APPEND _patch_args --build-kyua)
+            list(APPEND _parse_extra_args --build-kyua)
         endif()
         execute_process(
             COMMAND "${_FBSD_PY3}" -m scripts.parse_freebsd_usr_bin
                     --freebsd-src "${_src_abs}"
                     --output-dir "${_out_abs}"
-                    ${_patch_args}
+                    ${_parse_extra_args}
             WORKING_DIRECTORY "${_repo_root}"
             RESULT_VARIABLE _py_gen_rc
         )

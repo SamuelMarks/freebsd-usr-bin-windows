@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import runpy
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -329,9 +329,6 @@ def test_classify_tier_and_resolve_sources(tmp_path: Path) -> None:
     (gen_sub / "gen_only.c").write_text("int g;", encoding="utf-8")
     orig_direct = usr_bin_tool / "direct.c"
     orig_direct.write_text("int d;", encoding="utf-8")
-    staged_direct = tmp_path / "staged" / "direct.c"
-    staged_direct.parent.mkdir(parents=True)
-    staged_direct.write_text("int d_patched;", encoding="utf-8")
     (usr_bin_tool / "gram.y").write_text("%%", encoding="utf-8")
     (usr_bin_tool / "scan.l").write_text("%%", encoding="utf-8")
     (usr_bin_tool / "cxx_src.cc").write_text("int c;", encoding="utf-8")
@@ -341,10 +338,9 @@ def test_classify_tier_and_resolve_sources(tmp_path: Path) -> None:
         [usr_bin_tool],
         gen_sub,
         is_cxx=False,
-        staged_map={orig_direct.resolve(): staged_direct.resolve()},
     )
     assert len(resolved) == 4
-    assert str(staged_direct.resolve()) in resolved
+    assert str(orig_direct.resolve()) in resolved
 
     resolved_cxx = resolve_sources_for_prog(
         ["cxx_src.c"],
@@ -454,23 +450,6 @@ def test_stage_and_audit_synthetic_and_real_tree(
     )
     (bmake_dir / "main.c").write_text(f"int main(void) {{ return 0; }}{NL}", encoding="utf-8")
 
-    # Declarative patch applied to bmake/main.c
-    patches_dir = tmp_path / "patches"
-    patches_dir.mkdir()
-    (patches_dir / "bmake.patch").write_text(
-        NL.join(
-            [
-                "--- a/usr.bin/bmake/main.c",
-                "+++ b/usr.bin/bmake/main.c",
-                "@@ -1 +1 @@",
-                "-int main(void) { return 0; }",
-                "+int main(void) { return 0; /* patched */ }",
-            ]
-        )
-        + NL,
-        encoding="utf-8",
-    )
-
     cmd_dir = synth_usr_bin / "command"
     cmd_dir.mkdir()
     (cmd_dir / "Makefile").write_text(f"SCRIPTS= command.sh{NL}", encoding="utf-8")
@@ -534,6 +513,10 @@ def test_stage_and_audit_synthetic_and_real_tree(
         ("diff", "diff"),
         ("fetch", "fetch"),
         ("bspatch", "bspatch"),
+        ("tr", "tr"),
+        ("locale", "locale"),
+        ("rpcinfo", "rpcinfo"),
+        ("mkimg", "mkimg"),
     ):
         sp_dir = synth_usr_bin / special_name
         sp_dir.mkdir()
@@ -563,16 +546,20 @@ def test_stage_and_audit_synthetic_and_real_tree(
     top_mks, synth_specs, synth_bins = audit_freebsd_usr_bin_binaries(
         synth_src,
         synth_out,
-        patches_dir=patches_dir,
         heavy_subtrees=frozenset({"ofed"}),
     )
     # Second invocation onto same synth_out hits pre-existing fallback dispatcher branch
     audit_freebsd_usr_bin_binaries(synth_src, synth_out)
     assert top_mks == ["Makefile"]
-    assert len(synth_specs) == 26
+    assert len(synth_specs) == 30
     assert "FBSD_DIFF_BUILD=1" in next(b for b in synth_bins if b.prog == "diff").compile_defs
     assert "FBSD_FETCH_BUILD=1" in next(b for b in synth_bins if b.prog == "fetch").compile_defs
     assert "FBSD_BSPATCH_BUILD=1" in next(b for b in synth_bins if b.prog == "bspatch").compile_defs
+    assert "FBSD_TR_BUILD=1" in next(b for b in synth_bins if b.prog == "tr").compile_defs
+    assert "FBSD_LOCALE_BUILD=1" in next(b for b in synth_bins if b.prog == "locale").compile_defs
+    assert "FBSD_BSDIFF_BUILD=1" in next(b for b in synth_bins if b.prog == "bsdiff").compile_defs
+    assert "FBSD_RPCINFO_BUILD=1" in next(b for b in synth_bins if b.prog == "rpcinfo").compile_defs
+    assert "FBSD_MKIMG_BUILD=1" in next(b for b in synth_bins if b.prog == "mkimg").compile_defs
     gamma_bin = next(b for b in synth_bins if b.prog == "gamma")
     assert gamma_bin.yacc_sources
     assert gamma_bin.lex_sources
@@ -583,7 +570,7 @@ def test_stage_and_audit_synthetic_and_real_tree(
     assert all(not s.endswith("compat_recallocarray.c") for s in mandoc_bin.sources)
 
     _, compat_specs = audit_freebsd_usr_bin(synth_src, tmp_path / "compat_out")
-    assert len(compat_specs) == 26
+    assert len(compat_specs) == 30
 
     json_p, cmake_p = write_manifest_files(top_mks, synth_specs, synth_out, binaries=synth_bins)
     assert json_p.is_file()
@@ -709,7 +696,6 @@ def test_windows_backslash_duplicate_source_filtering(
         gen_dir: Path | None,
         *,
         is_cxx: bool = False,
-        staged_map: Mapping[Path, Path] | None = None,
     ) -> list[str]:
         """Return Windows-formatted source paths for ``chpass`` and ``mandoc``.
 
@@ -718,12 +704,11 @@ def test_windows_backslash_duplicate_source_filtering(
             search_paths: Search directories (unused in stub).
             gen_dir: Generated directory (unused in stub).
             is_cxx: C++ flag (unused in stub).
-            staged_map: Staged source mapping (unused in stub).
 
         Returns:
             List of simulated Windows drive-letter source paths.
         """
-        _ = (raw_srcs, search_paths, gen_dir, is_cxx, staged_map)
+        _ = (raw_srcs, search_paths, gen_dir, is_cxx)
         return [win_ch, win_pw, win_md, win_rc]
 
     monkeypatch.setattr(parser_mod, "resolve_sources_for_prog", _fake_resolve)
@@ -736,8 +721,8 @@ def test_windows_backslash_duplicate_source_filtering(
     )
     assert chpass_specs[0].sources == (win_ch, win_md, win_rc)
 
-    staged_pkg = tmp_path / "gen" / "staged_src" / "contrib" / "pkgconf"
-    staged_pkg.mkdir(parents=True)
+    up_pkg = srctop / "contrib" / "pkgconf"
+    up_pkg.mkdir(parents=True)
     mandoc_specs = parser_mod._parse_single_makefile_dir(
         mandoc_dir,
         "mandoc",
@@ -745,4 +730,4 @@ def test_windows_backslash_duplicate_source_filtering(
         tmp_path / "gen",
     )
     assert mandoc_specs[0].sources == (win_ch, win_pw, win_md)
-    assert str(staged_pkg.resolve()) in mandoc_specs[0].include_dirs
+    assert str(up_pkg.resolve()) in mandoc_specs[0].include_dirs

@@ -1,8 +1,10 @@
-"""Unit tests for ``scripts.stage_and_patch`` and upstream ``freebsd-src`` cleanliness."""
+"""Unit tests for ``scripts.stage_and_patch`` and upstream ``freebsd-src`` immutability."""
 
 from __future__ import annotations
 
+import runpy
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -10,333 +12,101 @@ import pytest
 
 from scripts.errors import ErrorCode, FreeBsdPortError
 from scripts.stage_and_patch import (
-    BS,
-    CRLF,
     LF,
-    TAB,
-    apply_unified_patch,
     detect_freebsd_major,
-    parse_unified_diff,
+    detect_freebsd_version,
+    discover_upstream_sources,
+    main,
+    parse_args,
     sanitized_git_env,
-    stage_patched_sources,
     verify_upstream_clean,
 )
 
 
-def test_parse_and_apply_unified_diff_success_branches() -> None:
-    """Verify single-hunk, multi-hunk, empty-file, CRLF, and no-trailing-newline patches."""
-    patch_text = LF.join(
-        [
-            "# Declarative test patch",
-            "diff --git a/usr.bin/foo/foo.c b/usr.bin/foo/foo.c",
-            "index 1111111..2222222 100644",
-            "--- a/usr.bin/foo/foo.c",
-            f"+++ b/usr.bin/foo/foo.c{TAB}2026-11-12",
-            "@@ -1,4 +1,5 @@",
-            " #include <stdio.h>",
-            "+#include <stdlib.h>",
-            " int main(void) {",
-            "-    return 1;",
-            "+    return 0;",
-            " }",
-            "",
-            "--- a/usr.bin/bar/bar.c",
-            "+++ usr.bin/bar/bar.c",
-            "@@ -0,0 +1 @@",
-            "+int bar_x = 1;",
-            f"{BS} No newline at end of file",
-            "",
-        ]
-    )
-    parsed = parse_unified_diff(patch_text)
-    assert len(parsed) == 2
-    assert parsed[0].target_rel_path == "usr.bin/foo/foo.c"
-    assert parsed[1].target_rel_path == "usr.bin/bar/bar.c"
+def test_detect_version_discover_sources_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify ``__FreeBSD_version`` detection, read-only source discovery, and CLI branches.
 
-    orig_lf = (
-        LF.join(
-            [
-                "#include <stdio.h>",
-                "int main(void) {",
-                "    return 1;",
-                "}",
-            ]
-        )
-        + LF
-    )
-    patched_lf = apply_unified_patch(orig_lf, parsed[0])
-    assert "#include <stdlib.h>" in patched_lf
-    assert "return 0;" in patched_lf
-    assert patched_lf.endswith(LF)
-    assert CRLF not in patched_lf
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+        capsys: Pytest stdout/stderr capture fixture.
+    """
+    missing_src = tmp_path / "missing_freebsd_src"
+    with pytest.raises(FreeBsdPortError) as exc_missing:
+        discover_upstream_sources(missing_src)
+    assert exc_missing.value.code is ErrorCode.SOURCE_TREE_NOT_FOUND
 
-    orig_crlf_no_eof_nl = CRLF.join(
-        [
-            "#include <stdio.h>",
-            "int main(void) {",
-            "    return 1;",
-            "}",
-        ]
-    )
-    patched_crlf = apply_unified_patch(orig_crlf_no_eof_nl, parsed[0])
-    assert CRLF in patched_crlf
-    assert not patched_crlf.endswith(CRLF)
+    src_root = tmp_path / "freebsd-src"
+    src_root.mkdir(parents=True)
+    with pytest.raises(FreeBsdPortError) as exc_subdir:
+        discover_upstream_sources(src_root, subdir="usr.bin")
+    assert exc_subdir.value.code is ErrorCode.SOURCE_TREE_NOT_FOUND
 
-    mid_nonl_patch = parse_unified_diff(
-        LF.join(
-            [
-                "--- a/usr.bin/baz/baz.c",
-                "+++ b/usr.bin/baz/baz.c",
-                "@@ -1 +1 @@",
-                "-old_val",
-                f"{BS} No newline at end of file",
-                "+new_val",
-                f"{BS} No newline at end of file",
-            ]
-        )
-    )
-    assert apply_unified_patch("old_val", mid_nonl_patch[0]) == "new_val"
-    assert apply_unified_patch("", parsed[1]) == f"int bar_x = 1;{LF}"
+    tool_dir = src_root / "usr.bin" / "printf"
+    tool_dir.mkdir(parents=True)
+    orig_c = tool_dir / "printf.c"
+    orig_h = tool_dir / "printf.h"
+    orig_mk = tool_dir / "Makefile"
+    orig_c.write_text(f"int main(void) {{ return 0; }}{LF}", encoding="utf-8")
+    orig_h.write_text(f"#define PRINTF_H 1{LF}", encoding="utf-8")
+    orig_mk.write_text(f"PROG=printf{LF}", encoding="utf-8")
 
-    del_all_patch = parse_unified_diff(
-        LF.join(
-            [
-                "--- a/usr.bin/del/del.c",
-                "+++ b/usr.bin/del/del.c",
-                "@@ -1 +0,0 @@",
-                "-gone",
-            ]
-        )
-    )
-    assert apply_unified_patch(f"gone{LF}", del_all_patch[0]) == ""
+    discovered = discover_upstream_sources(src_root)
+    assert discovered == (orig_c.resolve(), orig_h.resolve())
+
+    assert detect_freebsd_version(src_root) is None
+    assert detect_freebsd_major(src_root) is None
+    param_dir = src_root / "sys" / "sys"
+    param_dir.mkdir(parents=True)
+    param_h = param_dir / "param.h"
+    param_h.write_text(f"/* no version macro */{LF}", encoding="utf-8")
+    assert detect_freebsd_version(src_root) is None
+    assert detect_freebsd_major(src_root) is None
+    param_h.write_text(f"#define __FreeBSD_version 1600031{LF}", encoding="utf-8")
+    assert detect_freebsd_version(src_root) == 1600031
+    assert detect_freebsd_major(src_root) == 16
+
+    parsed = parse_args(["--freebsd-src", str(src_root), "--verify-clean"])
+    assert parsed.freebsd_src == src_root
+    assert parsed.verify_clean is True
+
+    assert main(["--freebsd-src", str(src_root)]) == 0
+    assert main(["--freebsd-src", str(src_root), "--verify-clean"]) == 0
+    assert main(["--freebsd-src", str(missing_src), "--verify-clean"]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    old_argv = sys.argv
+    sys.argv = ["stage_and_patch.py", "--freebsd-src", str(missing_src)]
+    try:
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "stage_and_patch.py"
+        with pytest.raises(SystemExit) as exc_exit:
+            runpy.run_path(str(script_path), run_name="__main__")
+        assert exc_exit.value.code == 1
+    finally:
+        sys.argv = old_argv
+    capsys.readouterr()
 
 
-def test_parse_and_apply_unified_diff_error_branches() -> None:
-    """Verify all validation and hunk mismatch error branches raise ``FreeBsdPortError``."""
-    bad_inputs = [
-        ("", "contains no file diffs"),
-        ("random line", "Unexpected line outside unified diff header"),
-        ("--- a/foo.c", "Missing"),
-        (f"--- a/foo.c{LF}+++ /dev/null{LF}@@ -1 +1 @@{LF}-a{LF}+b", "Invalid or empty"),
-        (f"--- a/foo.c{LF}+++ /etc/passwd{LF}@@ -1 +1 @@{LF}-a{LF}+b", "Unsafe absolute"),
-        (f"--- a/foo.c{LF}+++ b/../outside.c{LF}@@ -1 +1 @@{LF}-a{LF}+b", "Unsafe absolute"),
-        (f"--- a/foo.c{LF}+++ b/foo.c{LF}not a hunk", "Malformed hunk header"),
-        (f"--- a/foo.c{LF}+++ b/foo.c{LF}@@ -1,2 +1,2 @@{LF}bad_prefix", "Invalid hunk body"),
-        (f"--- a/foo.c{LF}+++ b/foo.c{LF}@@ -1,2 +1,2 @@{LF}-only_one", "Incomplete hunk"),
-        (
-            f"--- a/foo.c{LF}+++ b/foo.c{LF}{LF}"
-            f"--- a/bar.c{LF}+++ b/bar.c{LF}@@ -1 +1 @@{LF}-a{LF}+b",
-            "No hunks found",
-        ),
-    ]
-    for raw_patch, expected_msg in bad_inputs:
-        with pytest.raises(FreeBsdPortError, match=expected_msg) as exc_info:
-            parse_unified_diff(raw_patch)
-        assert exc_info.value.code is ErrorCode.PATCH_APPLY_ERROR
-
-    valid_patch = parse_unified_diff(
-        LF.join(
-            [
-                "--- a/foo.c",
-                "+++ b/foo.c",
-                "@@ -5,1 +5,1 @@",
-                "-expected_line",
-                "+replaced_line",
-            ]
-        )
-    )[0]
-    with pytest.raises(FreeBsdPortError, match="out of range") as range_exc:
-        apply_unified_patch(f"only_one_line{LF}", valid_patch)
-    assert range_exc.value.code is ErrorCode.PATCH_HUNK_MISMATCH
-
-    mismatch_patch = parse_unified_diff(
-        LF.join(
-            [
-                "--- a/foo.c",
-                "+++ b/foo.c",
-                "@@ -1,2 +1,2 @@",
-                " line1",
-                "-expected_line2",
-                "+new_line2",
-            ]
-        )
-    )[0]
-    with pytest.raises(FreeBsdPortError, match="mismatch") as mm_exc:
-        apply_unified_patch(f"line1{LF}different_line2{LF}", mismatch_patch)
-    assert mm_exc.value.code is ErrorCode.PATCH_HUNK_MISMATCH
-
-    with pytest.raises(FreeBsdPortError, match="<EOF>"):
-        apply_unified_patch(f"line1{LF}", mismatch_patch)
-
-    shifted_patch = parse_unified_diff(
-        LF.join(
-            [
-                "--- a/shifted.c",
-                "+++ b/shifted.c",
-                "@@ -2,2 +2,2 @@",
-                " anchor_ctx",
-                "-old_val",
-                "+new_val",
-            ]
-        )
-    )[0]
-    shifted_input = f"pre1{LF}pre2{LF}pre3{LF}anchor_ctx{LF}old_val{LF}tail{LF}"
-    assert (
-        apply_unified_patch(shifted_input, shifted_patch)
-        == f"pre1{LF}pre2{LF}pre3{LF}anchor_ctx{LF}new_val{LF}tail{LF}"
-    )
-
-
-def test_stage_patched_sources_and_verify_upstream_clean(
+def test_verify_upstream_clean_all_branches(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify out-of-tree staging, chained patches, and upstream git cleanliness checks.
+    """Verify upstream git cleanliness checks across clean, dirty, error, and pathspec modes.
 
     Args:
         tmp_path: Pytest temporary directory fixture.
         monkeypatch: Pytest monkeypatch fixture.
     """
     missing_src = tmp_path / "missing_freebsd_src"
-    with pytest.raises(FreeBsdPortError) as exc_missing:
-        stage_patched_sources(missing_src, tmp_path / "patches", tmp_path / "staged")
-    assert exc_missing.value.code is ErrorCode.SOURCE_TREE_NOT_FOUND
-
     with pytest.raises(FreeBsdPortError) as exc_clean_missing:
         verify_upstream_clean(missing_src)
     assert exc_clean_missing.value.code is ErrorCode.SOURCE_TREE_NOT_FOUND
 
     src_root = tmp_path / "freebsd-src"
-    tool_dir = src_root / "usr.bin" / "printf"
-    tool_dir.mkdir(parents=True)
-    orig_c = tool_dir / "printf.c"
-    orig_c.write_text(f"int x = 1;{LF}int y = 2;{LF}", encoding="utf-8")
-
+    src_root.mkdir(parents=True)
     verify_upstream_clean(src_root)
-    assert stage_patched_sources(src_root, tmp_path / "no_patches", tmp_path / "staged") == {}
-
-    patches_dir = tmp_path / "patches"
-    patches_dir.mkdir()
-    (patches_dir / "01_first.patch").write_text(
-        LF.join(
-            [
-                "--- a/usr.bin/printf/printf.c",
-                "+++ b/usr.bin/printf/printf.c",
-                "@@ -1,2 +1,2 @@",
-                "-int x = 1;",
-                "+int x = 10;",
-                " int y = 2;",
-            ]
-        )
-        + LF,
-        encoding="utf-8",
-    )
-    (patches_dir / "02_second.patch").write_text(
-        LF.join(
-            [
-                "--- a/usr.bin/printf/printf.c",
-                "+++ b/usr.bin/printf/printf.c",
-                "@@ -1,2 +1,2 @@",
-                " int x = 10;",
-                "-int y = 2;",
-                "+int y = 20;",
-            ]
-        )
-        + LF,
-        encoding="utf-8",
-    )
-
-    staged_dir = tmp_path / "staged"
-    staged_map = stage_patched_sources(src_root, patches_dir, staged_dir)
-    assert orig_c.resolve() in staged_map
-    staged_c = staged_map[orig_c.resolve()]
-    assert staged_c.read_text(encoding="utf-8") == f"int x = 10;{LF}int y = 20;{LF}"
-    assert orig_c.read_text(encoding="utf-8") == f"int x = 1;{LF}int y = 2;{LF}"
-
-    assert detect_freebsd_major(src_root) is None
-    param_dir = src_root / "sys" / "sys"
-    param_dir.mkdir(parents=True)
-    param_h = param_dir / "param.h"
-    param_h.write_text(f"/* no version macro */{LF}", encoding="utf-8")
-    assert detect_freebsd_major(src_root) is None
-    param_h.write_text(f"#define __FreeBSD_version 1500068{LF}", encoding="utf-8")
-    assert detect_freebsd_major(src_root) == 15
-
-    f15_dir = patches_dir / "freebsd15"
-    f15_dir.mkdir()
-    (f15_dir / "10_f15.patch").write_text(
-        LF.join(
-            [
-                "--- a/usr.bin/printf/printf.c",
-                "+++ b/usr.bin/printf/printf.c",
-                "@@ -1,2 +1,2 @@",
-                " int x = 10;",
-                "-int y = 20;",
-                "+int y = 150;",
-            ]
-        )
-        + LF,
-        encoding="utf-8",
-    )
-    f16_dir = patches_dir / "freebsd16"
-    f16_dir.mkdir()
-    (f16_dir / "10_f16.patch").write_text(
-        LF.join(
-            [
-                "--- a/usr.bin/nope16/nope.c",
-                "+++ b/usr.bin/nope16/nope.c",
-                "@@ -1 +1 @@",
-                "-a",
-                "+b",
-            ]
-        )
-        + LF,
-        encoding="utf-8",
-    )
-    orig_h = tool_dir / "printf.h"
-    orig_h.write_text(f"#define PRINTF_VER 1{LF}", encoding="utf-8")
-    sib_c = tool_dir / "helper.c"
-    sib_c.write_text(f'#include "printf.h"{LF}', encoding="utf-8")
-    sib_mk = tool_dir / "Makefile"
-    sib_mk.write_text(f"PROG=printf{LF}", encoding="utf-8")
-    (f15_dir / "11_f15_hdr.patch").write_text(
-        LF.join(
-            [
-                "--- a/usr.bin/printf/printf.h",
-                "+++ b/usr.bin/printf/printf.h",
-                "@@ -1 +1 @@",
-                "-#define PRINTF_VER 1",
-                "+#define PRINTF_VER 15",
-            ]
-        )
-        + LF,
-        encoding="utf-8",
-    )
-    staged_v15 = stage_patched_sources(src_root, patches_dir, tmp_path / "staged_v15")
-    assert (
-        staged_v15[orig_c.resolve()].read_text(encoding="utf-8")
-        == f"int x = 10;{LF}int y = 150;{LF}"
-    )
-    assert staged_v15[orig_h.resolve()].read_text(encoding="utf-8") == f"#define PRINTF_VER 15{LF}"
-    assert staged_v15[sib_c.resolve()].read_text(encoding="utf-8") == f'#include "printf.h"{LF}'
-    assert sib_mk.resolve() not in staged_v15
-
-    (patches_dir / "03_missing.patch").write_text(
-        LF.join(
-            [
-                "--- a/usr.bin/nope/nope.c",
-                "+++ b/usr.bin/nope/nope.c",
-                "@@ -1 +1 @@",
-                "-a",
-                "+b",
-            ]
-        )
-        + LF,
-        encoding="utf-8",
-    )
-    with pytest.raises(FreeBsdPortError) as exc_target:
-        stage_patched_sources(src_root, patches_dir, staged_dir)
-    assert exc_target.value.code is ErrorCode.SOURCE_TREE_NOT_FOUND
 
     (src_root / ".git").mkdir()
     assert sanitized_git_env({"PATH": "/usr/bin", "GIT_DIR": "/bad", "GIT_INDEX_FILE": "/idx"}) == {

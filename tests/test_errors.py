@@ -19,9 +19,9 @@ def _raise_sample_error() -> None:
     """Raise a sample ``FreeBsdPortError`` for ``pytest.raises`` verification.
 
     Raises:
-        FreeBsdPortError: Always raised with ``ErrorCode.PATCH_HUNK_MISMATCH``.
+        FreeBsdPortError: Always raised with ``ErrorCode.UPSTREAM_TREE_DIRTY``.
     """
-    raise FreeBsdPortError(ErrorCode.PATCH_HUNK_MISMATCH, "context mismatch")
+    raise FreeBsdPortError(ErrorCode.UPSTREAM_TREE_DIRTY, "dirty upstream tree")
 
 
 def test_error_code_members_and_formatting() -> None:
@@ -30,8 +30,6 @@ def test_error_code_members_and_formatting() -> None:
         "SOURCE_TREE_NOT_FOUND",
         "MAKEFILE_PARSE_ERROR",
         "UNRESOLVED_SOURCES",
-        "PATCH_APPLY_ERROR",
-        "PATCH_HUNK_MISMATCH",
         "UPSTREAM_TREE_DIRTY",
         "CODEGEN_FAILURE",
         "CMAKE_EMIT_ERROR",
@@ -56,7 +54,7 @@ def test_error_code_members_and_formatting() -> None:
     assert err_with_path.path == sample_path
     assert str(err_with_path) == f"[SOURCE_TREE_NOT_FOUND] missing usr.bin directory: {sample_path}"
 
-    with pytest.raises(FreeBsdPortError, match="PATCH_HUNK_MISMATCH"):
+    with pytest.raises(FreeBsdPortError, match="UPSTREAM_TREE_DIRTY"):
         _raise_sample_error()
 
 

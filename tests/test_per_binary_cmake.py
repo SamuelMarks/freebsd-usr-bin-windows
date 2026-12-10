@@ -12,7 +12,9 @@ import pytest
 from scripts.errors import ErrorCode, FreeBsdPortError
 from scripts.parse_freebsd_usr_bin import BinarySpec
 from scripts.per_binary_cmake import (
+    AUTO_WIN_MSVC_CERTIFIED_TAG,
     LF,
+    dos_8_3_stem,
     emit_all_per_binary_cmake,
     generate_per_binary_cmake,
     render_per_binary_cmakelists,
@@ -48,25 +50,30 @@ def test_render_per_binary_cmakelists_variants_and_errors(tmp_path: Path) -> Non
     assert exc_info.value.code is ErrorCode.CMAKE_EMIT_ERROR
 
     rich_c = tmp_path / "ar.c"
+    rich_cxx = tmp_path / "extra.cc"
     rich_y = tmp_path / "acpyacc.y"
     rich_l = tmp_path / "acplex.l"
-    for p in (rich_c, rich_y, rich_l):
+    for p in (rich_c, rich_cxx, rich_y, rich_l):
         p.write_text(f"int x;{LF}", encoding="utf-8")
+
+    assert dos_8_3_stem("bzip2recover") == "bzip2rec"
+    assert dos_8_3_stem("c++filt") == "cxxfilt"
+    assert dos_8_3_stem("...") == "fbsdprog"
 
     rich_spec = BinarySpec(
         prog="ar",
         subdir="ar",
         tier=1,
         is_cxx=True,
-        sources=(str(rich_c),),
+        sources=(str(rich_c), str(rich_cxx)),
         yacc_sources=(str(rich_y),),
         lex_sources=(str(rich_l),),
         generated_headers=("y.tab.h",),
-        include_dirs=(str(tmp_path),),
+        include_dirs=(str(tmp_path / "sub_inc"), str(Path("/tmp"))),
         compile_defs=("BSD_AR=1", "MAGIC='\"/usr/share/misc/magic\"'", r"RAW\ESC"),
         raw_libs=("archive", "elftc"),
         section3_targets=("fbsd_libarchive", "fbsd_libelftc"),
-        links=("ranlib",),
+        links=("ranlib", "bzip2recover_alias"),
         scripts=(),
     )
     cm_file = generate_per_binary_cmake(rich_spec, tmp_path, tmp_path, tmp_path / "gen")
@@ -93,12 +100,15 @@ def test_render_per_binary_cmakelists_variants_and_errors(tmp_path: Path) -> Non
     assert "option(FREEBSD_AUTO_WIN_MSVC_PREFER_LOCAL" in text
     assert (
         "set(FETCHCONTENT_UPDATES_DISCONNECTED_AUTO_WIN_MSVC "
-        'OFF CACHE BOOL "Always fetch latest master for auto_win_msvc" FORCE)'
+        'OFF CACHE BOOL "Fetch certified auto_win_msvc revision" FORCE)'
     ) in text
     assert (
         'file(REMOVE "${CMAKE_BINARY_DIR}/CMakeFiles/fc-stamp/auto_win_msvc/update.stamp")' in text
     )
-    assert "GIT_TAG master" in text
+    assert f"GIT_TAG {AUTO_WIN_MSVC_CERTIFIED_TAG}" in text
+    assert 'SOURCE_ROOT "${_FBSD_REAL_SRC_DIR}"' in text
+    assert "TRANSFORM_HEADERS" in text
+    assert "freebsd_cxx_compat_preinclude.h" in text
     assert "GIT_REMOTE_UPDATE_STRATEGY CHECKOUT" in text
     assert "GIT_SHALLOW_FILE" in text
     assert "unset(ENV{${_fbsd_git_env}})" in text
@@ -159,6 +169,26 @@ def test_render_per_binary_cmakelists_variants_and_errors(tmp_path: Path) -> Non
     assert "/Zc:__STDC__" not in y_txt
 
     vac_spec = BinarySpec(
+        prog="bzip2recover",
+        subdir="bzip2recover",
+        tier=1,
+        is_cxx=False,
+        sources=(str(rich_c),),
+        yacc_sources=(),
+        lex_sources=(),
+        generated_headers=(),
+        include_dirs=(),
+        compile_defs=(),
+        raw_libs=(),
+        section3_targets=(),
+        links=(),
+        scripts=(),
+    )
+    bzip2rec_txt = render_per_binary_cmakelists(vac_spec, tmp_path, tmp_path, tmp_path / "gen")
+    assert 'OUTPUT_NAME "bzip2rec"' in bzip2rec_txt
+    assert "add_test(NAME t_bzip2rec" in bzip2rec_txt
+
+    vac2_spec = BinarySpec(
         prog="vacation",
         subdir="vacation",
         tier=1,
@@ -174,7 +204,7 @@ def test_render_per_binary_cmakelists_variants_and_errors(tmp_path: Path) -> Non
         links=(),
         scripts=(),
     )
-    vac_txt = render_per_binary_cmakelists(vac_spec, tmp_path, tmp_path, tmp_path / "gen")
+    vac_txt = render_per_binary_cmakelists(vac2_spec, tmp_path, tmp_path, tmp_path / "gen")
     assert "/Zc:__STDC__" in vac_txt
 
 
@@ -256,8 +286,8 @@ def test_standalone_per_binary_cmake_configure_build_and_ctest(tmp_path: Path) -
     assert run_res.returncode == 0 and run_res.stdout.strip().isdigit()
 
 
-def test_auto_win_msvc_unpinned_tracks_latest_master(tmp_path: Path) -> None:
-    """Verify FetchContent always tracks latest ``master`` across fast-forwards and force-pushes.
+def test_auto_win_msvc_local_sibling_and_pinned_tag(tmp_path: Path) -> None:
+    """Verify FetchContent auto-detects sibling ``../auto-win-msvc`` and checks out pinned tag.
 
     Args:
         tmp_path: Pytest temporary directory fixture.
@@ -317,14 +347,21 @@ def test_auto_win_msvc_unpinned_tracks_latest_master(tmp_path: Path) -> None:
             encoding="utf-8",
         )
 
-    write_awm_cmakelists(work, "r1")
+    write_awm_cmakelists(work, "pinned_rev")
     subprocess.run([git_bin, "-C", str(work), "add", "."], check=True, env=clean_env)
     subprocess.run(
-        [git_bin, "-C", str(work), "commit", "-m", "r1"],
+        [git_bin, "-C", str(work), "commit", "-m", "pinned_rev"],
         check=True,
         capture_output=True,
         env=clean_env,
     )
+    pinned_sha = subprocess.run(
+        [git_bin, "-C", str(work), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=clean_env,
+    ).stdout.strip()
     subprocess.run(
         [git_bin, "-C", str(work), "push", "origin", "master"],
         check=True,
@@ -358,13 +395,17 @@ def test_auto_win_msvc_unpinned_tracks_latest_master(tmp_path: Path) -> None:
         scripts=(),
     )
     cm_file = generate_per_binary_cmake(pagesize_spec, synth_repo, tmp_path, gen_dir)
-    patched_cm = cm_file.read_text(encoding="utf-8").replace(
-        "https://github.com/SamuelMarks/auto-win-msvc.git",
-        remote.resolve().as_posix(),
+    patched_cm = (
+        cm_file.read_text(encoding="utf-8")
+        .replace(
+            "https://github.com/SamuelMarks/auto-win-msvc.git",
+            remote.resolve().as_posix(),
+        )
+        .replace(AUTO_WIN_MSVC_CERTIFIED_TAG, pinned_sha)
     )
     cm_file.write_text(patched_cm, encoding="utf-8")
 
-    bld_dir = tmp_path / "bld_awm_master"
+    bld_dir = tmp_path / "bld_awm_pinned"
     r_local = subprocess.run(
         [cmake_bin, "-S", str(cm_file.parent), "-B", str(bld_dir)],
         capture_output=True,
@@ -374,7 +415,7 @@ def test_auto_win_msvc_unpinned_tracks_latest_master(tmp_path: Path) -> None:
     )
     assert r_local.returncode == 0 and "SYNTH_AWM_REV=local" in r_local.stdout
 
-    r_r1 = subprocess.run(
+    r_pinned = subprocess.run(
         [
             cmake_bin,
             "-S",
@@ -389,65 +430,7 @@ def test_auto_win_msvc_unpinned_tracks_latest_master(tmp_path: Path) -> None:
         check=False,
         env=cmake_poison_env,
     )
-    assert r_r1.returncode == 0 and "SYNTH_AWM_REV=r1" in r_r1.stdout
-
-    write_awm_cmakelists(work, "r2")
-    subprocess.run(
-        [git_bin, "-C", str(work), "commit", "-am", "r2"],
-        check=True,
-        capture_output=True,
-        env=clean_env,
-    )
-    subprocess.run(
-        [git_bin, "-C", str(work), "push", "origin", "master"],
-        check=True,
-        capture_output=True,
-        env=clean_env,
-    )
-    r_r2 = subprocess.run(
-        [
-            cmake_bin,
-            "-S",
-            str(cm_file.parent),
-            "-B",
-            str(bld_dir),
-            "-DCMAKE_POLICY_DEFAULT_CMP0168=NEW",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=cmake_poison_env,
-    )
-    assert r_r2.returncode == 0 and "SYNTH_AWM_REV=r2" in r_r2.stdout
-
-    write_awm_cmakelists(work, "r3")
-    subprocess.run(
-        [git_bin, "-C", str(work), "commit", "--amend", "-am", "r3"],
-        check=True,
-        capture_output=True,
-        env=clean_env,
-    )
-    subprocess.run(
-        [git_bin, "-C", str(work), "push", "--force", "origin", "master"],
-        check=True,
-        capture_output=True,
-        env=clean_env,
-    )
-    r_r3 = subprocess.run(
-        [
-            cmake_bin,
-            "-S",
-            str(cm_file.parent),
-            "-B",
-            str(bld_dir),
-            "-DCMAKE_POLICY_DEFAULT_CMP0168=NEW",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=cmake_poison_env,
-    )
-    assert r_r3.returncode == 0 and "SYNTH_AWM_REV=r3" in r_r3.stdout
+    assert r_pinned.returncode == 0 and "SYNTH_AWM_REV=pinned_rev" in r_pinned.stdout
 
 
 def test_repository_cmake_files_forbid_globals(tmp_path: Path) -> None:
@@ -514,3 +497,7 @@ def test_repository_cmake_files_forbid_globals(tmp_path: Path) -> None:
     assert "target_compile_options(" in root_text
     assert "target_link_options(" in root_text
     assert "target_link_libraries(" in root_text
+    assert f"GIT_TAG {AUTO_WIN_MSVC_CERTIFIED_TAG}" in root_text
+    assert "test_upstream_immutability" in root_text
+    assert "TRANSFORM_HEADERS" in root_text
+    assert "TRANSFORM_HEADERS" in s3_text

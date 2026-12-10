@@ -174,7 +174,18 @@ def emit_curses_section3_sources(out_dir: Path) -> dict[str, Path]:
                 "_FBSD_CURSES_DATA int COLOR_PAIRS;",
                 "_FBSD_CURSES_DATA int TABSIZE;",
                 "_FBSD_CURSES_DATA int ESCDELAY;",
+                (
+                    "#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__) "
+                    "&& !defined(fbsd_libtinfow_EXPORTS) && !defined(fbsd_libcurses_EXPORTS) "
+                    "&& !defined(FBSD_CURSES_STATIC)"
+                ),
+                "#ifndef ttytype",
+                "#define ttytype fbsd_telnet_ttytype",
+                "#endif",
+                "extern char ttytype[];",
+                "#else",
                 "_FBSD_CURSES_DATA char ttytype[];",
+                "#endif",
                 "_FBSD_CURSES_DATA chtype acs_map[128];",
                 "#define COLOR_BLACK   0",
                 "#define COLOR_RED     1",
@@ -2102,7 +2113,15 @@ def emit_libsys_section3_sources(out_dir: Path) -> dict[str, Path]:
                 "#define OPENPAM_VERIFY_MODULE_FILE 3",
                 "#define OPENPAM_FALLBACK_TO_OTHER 4",
                 "#define OPENPAM_NUM_FEATURES 16",
+                (
+                    "#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__) "
+                    "&& !defined(fbsd_libsys_EXPORTS) && !defined(FBSD_SYS_STATIC)"
+                ),
+                "#define openpam_debug fbsd_compat_openpam_debug",
+                "extern int openpam_debug;",
+                "#else",
                 "_FBSD_SYS_DATA int openpam_debug;",
+                "#endif",
                 "_FBSD_SYS_DATA int openpam_ttyconv_timeout;",
                 "typedef struct pam_handle pam_handle_t;",
                 "struct pam_message { int msg_style; const char *msg; };",
@@ -2140,7 +2159,15 @@ def emit_libsys_section3_sources(out_dir: Path) -> dict[str, Path]:
                 "const char *pam_getenv(pam_handle_t *pamh, const char *name);",
                 "char **pam_getenvlist(pam_handle_t *pamh);",
                 "const char *pam_strerror(const pam_handle_t *pamh, int error_number);",
+                (
+                    "#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__) "
+                    "&& !defined(fbsd_libsys_EXPORTS) && !defined(FBSD_SYS_STATIC)"
+                ),
+                "#define pam_item_name fbsd_compat_pam_item_name",
+                "extern const char *pam_item_name[PAM_NUM_ITEMS];",
+                "#else",
                 "_FBSD_SYS_DATA const char *pam_item_name[PAM_NUM_ITEMS];",
+                "#endif",
                 "_FBSD_SYS_DATA const char *_pam_item_name[PAM_NUM_ITEMS];",
                 "int openpam_set_feature(int feature, int onoff);",
                 (
@@ -2222,10 +2249,20 @@ def emit_libsys_section3_sources(out_dir: Path) -> dict[str, Path]:
                 "const char *yperr_string(int incode);",
                 "int ypprot_err(unsigned int incode);",
                 (
+                    "#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__) "
+                    "&& !defined(fbsd_libsys_EXPORTS) && !defined(FBSD_SYS_STATIC)"
+                ),
+                "#define ypresp_allfn fbsd_compat_ypresp_allfn",
+                "#define ypresp_data fbsd_compat_ypresp_data",
+                "extern int (*ypresp_allfn)(unsigned long, char *, int, char *, int, void *);",
+                "extern void *ypresp_data;",
+                "#else",
+                (
                     "_FBSD_SYS_DATA int (*ypresp_allfn)"
                     "(unsigned long, char *, int, char *, int, void *);"
                 ),
                 "_FBSD_SYS_DATA void *ypresp_data;",
+                "#endif",
                 "#ifdef __cplusplus",
                 "}",
                 "#endif",

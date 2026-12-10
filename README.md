@@ -11,7 +11,7 @@ Native Windows (MSVC `X64`, `X86`, `ARM64`) and 32-bit Protected-Mode DOS (`Open
 ## Highlights
 
 - **Zero Upstream Modifications**: Compiles directly from `../freebsd-src` without editing a single `.c` or `.h` file (`git -C ../freebsd-src diff --exit-code` verified in CI and `pytest`).
-- **Zero In-Repo C/H Files**: Enforced by the `forbid-c-headers-and-sources` pre-commit hook. Reusable POSIX/BSD/FreeBSD polyfills live in `../auto-win-msvc`, utility-specific adjustments use declarative `patches/*.patch` staged into `${CMAKE_BINARY_DIR}/freebsd_generated/staged_src`, and generated headers/dispatchers live exclusively under `${CMAKE_BINARY_DIR}/freebsd_generated`.
+- **Zero In-Repo C/H or Patch Files**: Enforced by the `forbid-c-headers-and-sources`, `forbid-patch-and-diff-files`, and `forbid-legacy-patch-hunk` pre-commit hooks. Reusable POSIX/BSD/FreeBSD polyfills live in `../auto-win-msvc`, C/header syntax lowering is performed out-of-tree via `auto_win_msvc_transform_sources` (`cdd-c-transform`), and generated shim headers/dispatchers live exclusively under `${CMAKE_BINARY_DIR}/freebsd_generated`.
 - **Out-of-Tree Per-Binary `CMakeLists.txt`**:
   - Configure-time generation emits `${CMAKE_BINARY_DIR}/freebsd_generated/per_binary/<prog>/CMakeLists.txt` for every concrete `usr.bin` executable (`286` subprojects).
   - Each generated `CMakeLists.txt` works **both** via `add_subdirectory()` from the root `CMakeLists.txt` and as an isolated standalone CMake project (`cmake -S build/freebsd_generated/per_binary/printf -B build_printf`) that builds only `<prog>`'s required Section 3 backing libraries.

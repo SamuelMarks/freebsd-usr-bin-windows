@@ -40,12 +40,19 @@ def test_emit_all_section3_shims_and_compile(tmp_path: Path) -> None:
     sys_files = emit_libsys_section3_sources(tmp_path / "libsys")
     assert "security/pam_appl.h" in sys_files
     assert "rpcsvc/ypclnt.h" in sys_files
-    assert "_FBSD_SYS_DATA void *ypresp_data;" in sys_files["rpcsvc/ypclnt.h"].read_text(
-        encoding="utf-8"
-    )
+    ypclnt_txt = sys_files["rpcsvc/ypclnt.h"].read_text(encoding="utf-8")
+    assert "_FBSD_SYS_DATA void *ypresp_data;" in ypclnt_txt
+    assert "fbsd_compat_ypresp_data" in ypclnt_txt
     assert "sys/nv.h" in sys_files
     assert "fbsd_sys.c" in sys_files
     assert "FBSD_NEED_FALLBACK_CRYPT" in sys_files["fbsd_sys.c"].read_text(encoding="utf-8")
+
+    s3_cmake = (
+        Path(__file__).resolve().parent.parent / "cmake" / "FreeBsdInternalLibs.cmake"
+    ).read_text(encoding="utf-8")
+    assert 'SOURCE_ROOT "${_S3_REAL_SRC_DIR}"' in s3_cmake
+    assert "TRANSFORM_HEADERS" in s3_cmake
+    assert "_fbsd_resolve_staged_or_upstream" not in s3_cmake
 
     la_files = emit_libarchive_win32_sources(tmp_path / "libarchive")
     assert "archive_windows.h" in la_files

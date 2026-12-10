@@ -3,7 +3,7 @@
 Provides a single unified ``ErrorCode`` enumeration, ``FreeBsdPortError``
 exception class, and timestamp-preserving ``write_text_if_changed`` /
 ``write_bytes_if_changed`` helpers used across all build-manifest,
-code-generation, source-staging, CMake-emission, release-packaging, and
+code-generation, upstream-verification, CMake-emission, release-packaging, and
 test-runner scripts.
 """
 
@@ -20,8 +20,6 @@ class ErrorCode(enum.Enum):
         SOURCE_TREE_NOT_FOUND: Upstream ``freebsd-src`` or required path is missing.
         MAKEFILE_PARSE_ERROR: FreeBSD ``Makefile`` syntax or directive could not be parsed.
         UNRESOLVED_SOURCES: Expected C/C++ source files for a target could not be resolved.
-        PATCH_APPLY_ERROR: Unified diff ``.patch`` file is malformed or unsafe.
-        PATCH_HUNK_MISMATCH: Unified diff hunk context did not match upstream file content.
         UPSTREAM_TREE_DIRTY: ``../freebsd-src`` has uncommitted modifications or untracked files.
         CODEGEN_FAILURE: Build-time C/header/coverage code generation failed.
         CMAKE_EMIT_ERROR: Out-of-tree ``CMakeLists.txt`` emission failed validation.
@@ -32,8 +30,6 @@ class ErrorCode(enum.Enum):
     SOURCE_TREE_NOT_FOUND = "SOURCE_TREE_NOT_FOUND"
     MAKEFILE_PARSE_ERROR = "MAKEFILE_PARSE_ERROR"
     UNRESOLVED_SOURCES = "UNRESOLVED_SOURCES"
-    PATCH_APPLY_ERROR = "PATCH_APPLY_ERROR"
-    PATCH_HUNK_MISMATCH = "PATCH_HUNK_MISMATCH"
     UPSTREAM_TREE_DIRTY = "UPSTREAM_TREE_DIRTY"
     CODEGEN_FAILURE = "CODEGEN_FAILURE"
     CMAKE_EMIT_ERROR = "CMAKE_EMIT_ERROR"

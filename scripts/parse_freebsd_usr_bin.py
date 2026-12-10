@@ -6,7 +6,7 @@ Audits all 280 entries (274 subdirectories and 6 top-level Makefiles) in
 containers and ``PROGS=`` Makefiles into concrete ``BinarySpec`` targets, maps
 all 68 ``LIBADD`` libraries to canonical Section 3 CMake targets, evaluates
 FreeBSD ``.if`` / ``.elif`` / ``.else`` / ``.endif`` blocks deterministically,
-stages declarative ``.patch`` files and build-time codegen artifacts out-of-tree,
+emits out-of-tree build-time codegen artifacts,
 and writes ``freebsd_usr_bin_manifest.json`` and ``freebsd_usr_bin_targets.cmake``.
 """
 
@@ -29,7 +29,6 @@ from scripts.errors import (
     write_text_if_changed,
 )
 from scripts.script_applets import emit_all_script_applets, generate_script_applet_c
-from scripts.stage_and_patch import stage_patched_sources
 
 NL: str = chr(10)
 TAB: str = chr(9)
@@ -818,29 +817,18 @@ def generate_dispatcher_c(applet_name: str) -> str:
 def stage_build_time_generated_files(
     freebsd_src: Path,
     generated_dir: Path,
-    patches_dir: Path | None = None,
 ) -> dict[str, Path]:
-    """Emit all build-time generated C/H files and staged patches into ``generated_dir``.
+    """Emit all build-time generated C/H files into ``generated_dir``.
 
     Args:
         freebsd_src: Path to ``../freebsd-src``.
         generated_dir: Destination directory (e.g. ``build/freebsd_generated``).
-        patches_dir: Optional ``patches/`` directory containing ``.patch`` files.
 
     Returns:
         Dictionary mapping logical relative keys to generated file ``Path``s.
     """
     generated_dir.mkdir(parents=True, exist_ok=True)
     emitted: dict[str, Path] = {}
-
-    if patches_dir is not None and patches_dir.is_dir():
-        staged_map = stage_patched_sources(
-            freebsd_src,
-            patches_dir,
-            generated_dir / "staged_src",
-        )
-        for orig_p, staged_p in staged_map.items():
-            emitted[f"staged_src/{orig_p.name}"] = staged_p
 
     getconf_src = freebsd_src / "usr.bin" / "getconf"
     if getconf_src.is_dir():
@@ -987,16 +975,14 @@ def resolve_sources_for_prog(
     generated_subdir: Path | None,
     *,
     is_cxx: bool = False,
-    staged_map: Mapping[Path, Path] | None = None,
 ) -> tuple[str, ...]:
-    """Resolve source filenames across ``.PATH``, ``generated_subdir``, and ``staged_map``.
+    """Resolve source filenames across ``.PATH`` and ``generated_subdir``.
 
     Args:
         raw_srcs: List of source filenames from ``SRCS``.
         search_paths: Ordered list of ``.PATH`` directories to search.
         generated_subdir: Optional generated files directory for this utility.
         is_cxx: Whether the target is a C++ program.
-        staged_map: Optional mapping from upstream ``freebsd_src`` path to staged patched copy.
 
     Returns:
         Tuple of resolved absolute path strings.
@@ -1025,8 +1011,6 @@ def resolve_sources_for_prog(
             if found_path is not None:
                 break
         if found_path is not None:
-            if staged_map is not None and found_path in staged_map:
-                found_path = staged_map[found_path]
             resolved.append(str(found_path))
     return tuple(resolved)
 
@@ -1072,7 +1056,6 @@ def _parse_single_makefile_dir(
     rel_subdir: str,
     srctop: Path,
     generated_dir: Path,
-    staged_map: Mapping[Path, Path] | None = None,
     *,
     enable_heavy_subtrees: bool = False,
 ) -> list[BinarySpec]:
@@ -1083,7 +1066,6 @@ def _parse_single_makefile_dir(
         rel_subdir: Relative path under ``usr.bin`` (e.g. ``ncurses`` or ``bsdiff/bspatch``).
         srctop: Resolved ``freebsd-src`` root directory.
         generated_dir: Out-of-tree ``freebsd_generated`` directory.
-        staged_map: Optional map of upstream paths to patched copies.
         enable_heavy_subtrees: Whether to expand full C++ sources for ``clang``/``kyua``/``ofed``.
 
     Returns:
@@ -1228,14 +1210,10 @@ def _parse_single_makefile_dir(
             search_paths,
             gen_sub,
             is_cxx=is_cxx,
-            staged_map=staged_map,
         )
         c_srcs, y_srcs, l_srcs = _split_resolved_sources(resolved_all)
 
         inc_dirs: list[str] = [str(curdir)]
-        staged_curdir = (generated_dir / "staged_src" / "usr.bin" / rel_subdir).resolve()
-        if staged_curdir.is_dir():
-            inc_dirs.insert(0, str(staged_curdir))
         if gen_sub.is_dir():
             inc_dirs.insert(0, str(gen_sub.resolve()))
         cg_base = (generated_dir / "codegen").resolve()
@@ -1257,9 +1235,9 @@ def _parse_single_makefile_dir(
         if "fbsd_libxo" in s3_targets:
             inc_dirs.insert(0, str((generated_dir / "include" / "libxo").resolve()))
         if "fbsd_libpkgconf" in s3_targets:
-            staged_pkgconf = (generated_dir / "staged_src" / "contrib" / "pkgconf").resolve()
-            if staged_pkgconf.is_dir():
-                inc_dirs.insert(0, str(staged_pkgconf))
+            up_pkgconf = (srctop / "contrib" / "pkgconf").resolve()
+            if up_pkgconf.is_dir():
+                inc_dirs.insert(0, str(up_pkgconf))
         if "fbsd_libldns" in s3_targets:
             inc_dirs.insert(0, str(cg_base / "ldns" / "ldns"))
             inc_dirs.insert(0, str(cg_base / "ldns"))
@@ -1280,6 +1258,11 @@ def _parse_single_makefile_dir(
             s3_targets = tuple(dict.fromkeys([*s3_targets, "fbsd_libbsdxml", "fbsd_libsbuf"]))
         if prog_name == "chpass":
             c_srcs = tuple(s for s in c_srcs if _source_basename(s) != "pw_scan.c")
+            chpass_cg = cg_base / "chpass"
+            chpass_atot_c = (chpass_cg / "fbsd_chpass_atot.c").resolve()
+            inc_dirs.insert(0, str(chpass_cg))
+            if chpass_atot_c.is_file():
+                c_srcs = tuple(dict.fromkeys([*c_srcs, str(chpass_atot_c)]))
         if prog_name == "mandoc":
             c_srcs = tuple(s for s in c_srcs if _source_basename(s) != "compat_recallocarray.c")
         if prog_name == "vacation":
@@ -1290,7 +1273,7 @@ def _parse_single_makefile_dir(
             if vac_sm_c.is_file():
                 c_srcs = tuple(dict.fromkeys([*c_srcs, str(vac_sm_c)]))
         if prog_name == "mkimg":
-            extra_defs.append("FBSD_SKIP_PREINCLUDE_ENDIAN=1")
+            extra_defs.extend(["FBSD_SKIP_PREINCLUDE_ENDIAN=1", "FBSD_MKIMG_BUILD=1"])
         if prog_name in ("showmount", "gprof"):
             extra_defs.append("FBSD_SKIP_PREINCLUDE_STDBOOL=1")
         if prog_name == "telnet":
@@ -1314,6 +1297,8 @@ def _parse_single_makefile_dir(
             inc_dirs.insert(0, str(cg_base / "vi"))
         if prog_name == "xz":
             inc_dirs.insert(0, str(cg_base / "liblzma"))
+        if prog_name in ("xz", "zstd"):
+            extra_defs.append("FBSD_CLI_REDEF_MODE_T=1")
         if prog_name == "file":
             inc_dirs.insert(0, str(cg_base / "libmagic"))
         if prog_name == "xopo":
@@ -1324,6 +1309,14 @@ def _parse_single_makefile_dir(
             extra_defs.append("FBSD_JOIN_BUILD=1")
         if prog_name in ("tr", "fortune", "gprof", "less", "lessecho", "lesskey", "talk"):
             extra_defs.append("FBSD_UNDEF_WIN32_DELETE=1")
+        if prog_name == "tr":
+            extra_defs.append("FBSD_TR_BUILD=1")
+        if prog_name == "locale":
+            extra_defs.append("FBSD_LOCALE_BUILD=1")
+        if prog_name == "bsdiff":
+            extra_defs.append("FBSD_BSDIFF_BUILD=1")
+        if prog_name == "rpcinfo":
+            extra_defs.append("FBSD_RPCINFO_BUILD=1")
         if prog_name == "lesskey" and (generated_dir / "less").is_dir():
             inc_dirs.insert(0, str((generated_dir / "less").resolve()))
         if prog_name == "dpv" and (cg_base / "libdpv").is_dir():
@@ -1367,11 +1360,9 @@ def _parse_single_makefile_dir(
             extra_defs.append("FBSD_FTP_BUILD=1")
         if prog_name == "localedef":
             extra_defs.extend(["FBSD_LOCALEDEF_BUILD=1", "COLL_WEIGHTS_MAX=10"])
-            staged_boot = (
-                generated_dir / "staged_src" / "usr.bin" / "localedef" / "bootstrap"
-            ).resolve()
-            if staged_boot.is_dir():
-                inc_dirs.insert(0, str(staged_boot))
+            cg_localedef = (cg_base / "localedef").resolve()
+            if cg_localedef.is_dir():
+                inc_dirs.insert(0, str(cg_localedef))
         if prog_name == "nc":
             extra_defs.append("AUTO_WIN_MSVC_NO_FUNCTION_MACROS=1")
         if prog_name == "file":
@@ -1386,10 +1377,12 @@ def _parse_single_makefile_dir(
                 if cdir.is_dir():
                     inc_dirs.append(str(cdir.resolve()))
         kernel_sys_dir = str((srctop / "sys").resolve())
+        localedef_boot_dir = str((srctop / "usr.bin" / "localedef" / "bootstrap").resolve())
         for extra_inc in cflags_incs:
             if (
                 extra_inc not in inc_dirs
                 and extra_inc != kernel_sys_dir
+                and extra_inc != localedef_boot_dir
                 and not (prog_name == "wg" and extra_inc.endswith("wireguard-tools"))
             ):
                 inc_dirs.append(extra_inc)
@@ -1438,7 +1431,6 @@ def _parse_single_makefile_dir(
 def audit_freebsd_usr_bin_binaries(
     freebsd_src: Path,
     generated_dir: Path,
-    patches_dir: Path | None = None,
     heavy_subtrees: frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[UtilitySpec], list[BinarySpec]]:
     """Audit all 280 ``usr.bin`` entries and expand concrete ``BinarySpec`` targets.
@@ -1446,7 +1438,6 @@ def audit_freebsd_usr_bin_binaries(
     Args:
         freebsd_src: Path to ``../freebsd-src`` (or ``./freebsd-src``).
         generated_dir: Out-of-tree ``freebsd_generated`` directory.
-        patches_dir: Optional directory containing ``.patch`` files.
         heavy_subtrees: Optional set of heavy subtrees (``clang``, ``ofed``,
             ``kyua``) enabled for full upstream Makefile expansion.
 
@@ -1465,12 +1456,7 @@ def audit_freebsd_usr_bin_binaries(
             path=usr_bin,
         )
 
-    stage_build_time_generated_files(srctop, generated_dir, patches_dir=patches_dir)
-    staged_map = (
-        stage_patched_sources(srctop, patches_dir, generated_dir / "staged_src")
-        if patches_dir is not None and patches_dir.is_dir()
-        else None
-    )
+    stage_build_time_generated_files(srctop, generated_dir)
 
     all_entries = sorted(os.listdir(usr_bin))
     top_mks = [e for e in all_entries if not (usr_bin / e).is_dir()]
@@ -1492,7 +1478,6 @@ def audit_freebsd_usr_bin_binaries(
                             f"{d_name}/{child_name}",
                             srctop,
                             generated_dir,
-                            staged_map=staged_map,
                         )
                     )
             raw_binaries.extend(sub_bins)
@@ -1534,7 +1519,6 @@ def audit_freebsd_usr_bin_binaries(
             d_name,
             srctop,
             generated_dir,
-            staged_map=staged_map,
             enable_heavy_subtrees=(d_name in heavy_subtrees),
         )
         raw_binaries.extend(dir_bins)
@@ -1703,12 +1687,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Output directory for generated sources and CMake manifests.",
     )
     parser.add_argument(
-        "--patches-dir",
-        type=Path,
-        default=None,
-        help="Directory containing declarative .patch files (default: auto patches/).",
-    )
-    parser.add_argument(
         "--build-clang",
         action="store_true",
         help="Expand full upstream usr.bin/clang Makefile subtree.",
@@ -1742,9 +1720,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     freebsd_src: Path = (
         args.freebsd_src if args.freebsd_src is not None else locate_default_freebsd_src(repo_root)
     )
-    active_patches_dir: Path | None = args.patches_dir
-    if active_patches_dir is None and (freebsd_src / "contrib").is_dir():
-        active_patches_dir = repo_root / "patches"
     enabled_heavy = frozenset(
         name
         for name, flag in (
@@ -1758,7 +1733,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         top_mks, specs, binaries = audit_freebsd_usr_bin_binaries(
             freebsd_src,
             args.output_dir,
-            patches_dir=active_patches_dir,
             heavy_subtrees=enabled_heavy,
         )
         write_manifest_files(top_mks, specs, args.output_dir, binaries=binaries)

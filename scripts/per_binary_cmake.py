@@ -10,9 +10,10 @@ Each generated ``CMakeLists.txt`` supports dual execution modes:
      building only ``<prog>``'s transitive Section 3 libraries, compiling
      ``<prog>``, registering ``CTest`` smoke checks, and configuring ``CPack``.
   2. **Root Subdirectory Mode** (``add_subdirectory()`` from root ``CMakeLists.txt``):
-     Creates ``fbsd_bin_<id>`` with ``OUTPUT_NAME "<prog>"``, stages runtime
-     Section 3 ``.dll``s on Windows, creates ``LINKS`` alias binaries, and
-     registers ``COMPONENT <prog>`` and ``COMPONENT suite`` install rules.
+     Creates ``fbsd_bin_<id>`` with ``OUTPUT_NAME "<prog>"`` (or 8.3 stem on DOS),
+     stages runtime Section 3 ``.dll``s on Windows, creates ``LINKS`` alias
+     binaries, and registers ``COMPONENT <prog>`` and ``COMPONENT suite`` install
+     rules.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ from scripts.parse_freebsd_usr_bin import BinarySpec
 
 LF: str = chr(10)
 
+AUTO_WIN_MSVC_CERTIFIED_TAG: str = "7c663269c7d511fc4a0f3e33bd6a20d6fde66a55"
+
 
 def _posix(path: Path | str) -> str:
     """Convert ``path`` to a forward-slash CMake-safe string.
@@ -38,6 +41,19 @@ def _posix(path: Path | str) -> str:
         POSIX-formatted path string.
     """
     return Path(path).resolve().as_posix()
+
+
+def dos_8_3_stem(name: str) -> str:
+    """Derive a deterministic MS-DOS 8.3-compliant lowercase executable stem.
+
+    Args:
+        name: Upstream FreeBSD program or alias name.
+
+    Returns:
+        Alphanumeric/underscore stem of at most 8 characters.
+    """
+    cleaned = re.sub(r"[^a-z0-9_]", "", name.replace("+", "x").lower())[:8]
+    return cleaned if cleaned else "fbsdprog"
 
 
 def render_per_binary_cmakelists(
@@ -67,6 +83,8 @@ def render_per_binary_cmakelists(
         )
 
     safe_id = sanitize_applet_id(spec.prog)
+    upper_id = safe_id.upper()
+    dos_stem = dos_8_3_stem(spec.prog)
     langs = "C CXX" if spec.is_cxx else "C"
     repo_posix = _posix(repo_root)
     fbsd_posix = _posix(freebsd_src)
@@ -159,7 +177,7 @@ def render_per_binary_cmakelists(
             "        endif()",
             (
                 "        set(FETCHCONTENT_UPDATES_DISCONNECTED_AUTO_WIN_MSVC "
-                'OFF CACHE BOOL "Always fetch latest master for auto_win_msvc" FORCE)'
+                'OFF CACHE BOOL "Fetch certified auto_win_msvc revision" FORCE)'
             ),
             (
                 '        file(REMOVE "${CMAKE_BINARY_DIR}'
@@ -190,7 +208,7 @@ def render_per_binary_cmakelists(
             "        FetchContent_Declare(",
             "            auto_win_msvc",
             "            GIT_REPOSITORY https://github.com/SamuelMarks/auto-win-msvc.git",
-            "            GIT_TAG master",
+            f"            GIT_TAG {AUTO_WIN_MSVC_CERTIFIED_TAG}",
             "            GIT_REMOTE_UPDATE_STRATEGY CHECKOUT",
             "        )",
             "        FetchContent_MakeAvailable(auto_win_msvc)",
@@ -240,7 +258,7 @@ def render_per_binary_cmakelists(
 
     lines.extend(["endif()", ""])
 
-    lines.append(f"set(_FBSD_{safe_id.upper()}_RAW_SOURCES")
+    lines.append(f"set(_FBSD_{upper_id}_RAW_SOURCES")
     for src in spec.sources:
         lines.append(f'    "{_posix(src)}"')
     lines.append(")")
@@ -248,7 +266,7 @@ def render_per_binary_cmakelists(
         [
             'if(_FBSD_STANDALONE_BINARY AND EXISTS "${FREEBSD_GEN_DIR}/src/freebsd_libcompat.c")',
             (
-                f"    list(APPEND _FBSD_{safe_id.upper()}_RAW_SOURCES "
+                f"    list(APPEND _FBSD_{upper_id}_RAW_SOURCES "
                 '"${FREEBSD_GEN_DIR}/src/freebsd_libcompat.c")'
             ),
             "endif()",
@@ -272,33 +290,44 @@ def render_per_binary_cmakelists(
             lines.append(f"        LEX_SOURCES {l_joined}")
         lines.extend(
             [
-                f"        OUT_SOURCES_VAR _FBSD_{safe_id.upper()}_CODEGEN_SOURCES",
-                f"        OUT_HEADERS_VAR _FBSD_{safe_id.upper()}_CODEGEN_HEADERS",
-                f"        OUT_INC_VAR _FBSD_{safe_id.upper()}_CODEGEN_INC",
+                f"        OUT_SOURCES_VAR _FBSD_{upper_id}_CODEGEN_SOURCES",
+                f"        OUT_HEADERS_VAR _FBSD_{upper_id}_CODEGEN_HEADERS",
+                f"        OUT_INC_VAR _FBSD_{upper_id}_CODEGEN_INC",
                 "    )",
                 (
-                    f"    list(APPEND _FBSD_{safe_id.upper()}_RAW_SOURCES "
-                    f"${{_FBSD_{safe_id.upper()}_CODEGEN_SOURCES}})"
+                    f"    list(APPEND _FBSD_{upper_id}_RAW_SOURCES "
+                    f"${{_FBSD_{upper_id}_CODEGEN_SOURCES}})"
                 ),
                 "endif()",
             ]
         )
 
-    hdr_dep_arg = f" ${{_FBSD_{safe_id.upper()}_CODEGEN_HEADERS}}" if spec.yacc_sources else ""
+    inc_posix_list = [_posix(inc) for inc in spec.include_dirs]
+    hdr_dep_arg = f" ${{_FBSD_{upper_id}_CODEGEN_HEADERS}}" if spec.yacc_sources else ""
     lines.extend(
         [
             "",
-            "if((MSVC OR FREEBSD_TARGET_DOS) AND COMMAND auto_win_msvc_transform_sources)",
+            (
+                "if((MSVC OR FREEBSD_TARGET_DOS) AND COMMAND auto_win_msvc_transform_sources "
+                f"AND _FBSD_{upper_id}_RAW_SOURCES)"
+            ),
+            '    get_filename_component(_FBSD_REAL_SRC_DIR "${FREEBSD_SRC_DIR}" REALPATH)',
             "    auto_win_msvc_transform_sources(",
             f'        OUTPUT_DIR "${{CMAKE_CURRENT_BINARY_DIR}}/transformed_{safe_id}"',
-            f"        OUTPUT_VAR _FBSD_{safe_id.upper()}_ACTIVE_SOURCES",
-            f"        SOURCES ${{_FBSD_{safe_id.upper()}_RAW_SOURCES}}",
+            f"        OUTPUT_VAR _FBSD_{upper_id}_ACTIVE_SOURCES",
+            '        SOURCE_ROOT "${_FBSD_REAL_SRC_DIR}"',
+            "        TRANSFORM_HEADERS",
+        ]
+    )
+    if inc_posix_list:
+        inc_joined = " ".join(f'"{inc_p}"' for inc_p in inc_posix_list)
+        lines.append(f"        INCLUDE_DIRS {inc_joined}")
+    lines.extend(
+        [
+            f"        SOURCES ${{_FBSD_{upper_id}_RAW_SOURCES}}",
             "    )",
             "else()",
-            (
-                f"    set(_FBSD_{safe_id.upper()}_ACTIVE_SOURCES "
-                f"${{_FBSD_{safe_id.upper()}_RAW_SOURCES}})"
-            ),
+            (f"    set(_FBSD_{upper_id}_ACTIVE_SOURCES ${{_FBSD_{upper_id}_RAW_SOURCES}})"),
             "endif()",
             "",
             "if(_FBSD_STANDALONE_BINARY)",
@@ -310,7 +339,7 @@ def render_per_binary_cmakelists(
             "add_executable(${_FBSD_TARGET})",
             (
                 f"target_sources(${{_FBSD_TARGET}} PRIVATE "
-                f"${{_FBSD_{safe_id.upper()}_ACTIVE_SOURCES}}{hdr_dep_arg})"
+                f"${{_FBSD_{upper_id}_ACTIVE_SOURCES}}{hdr_dep_arg})"
             ),
             'if("c_std_11" IN_LIST CMAKE_C_COMPILE_FEATURES)',
             "    target_compile_features(${_FBSD_TARGET} PRIVATE c_std_11)",
@@ -339,14 +368,32 @@ def render_per_binary_cmakelists(
             f'    OUTPUT_NAME "{spec.prog}"',
             '    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"',
             ")",
-            "",
-            "target_include_directories(${_FBSD_TARGET} BEFORE PRIVATE",
         ]
     )
-    for inc in spec.include_dirs:
-        lines.append(f'    "{_posix(inc)}"')
+    if dos_stem != spec.prog:
+        lines.extend(
+            [
+                "if(FREEBSD_TARGET_DOS)",
+                f'    set_target_properties(${{_FBSD_TARGET}} PROPERTIES OUTPUT_NAME "{dos_stem}")',
+                "endif()",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "target_include_directories(${_FBSD_TARGET} BEFORE PRIVATE",
+            f'    "${{CMAKE_CURRENT_BINARY_DIR}}/transformed_{safe_id}"',
+        ]
+    )
+    fbsd_prefix = f"{fbsd_posix}/"
+    for inc_p in inc_posix_list:
+        if inc_p.startswith(fbsd_prefix):
+            rel_inc = inc_p[len(fbsd_prefix) :]
+            lines.append(f'    "${{CMAKE_CURRENT_BINARY_DIR}}/transformed_{safe_id}/{rel_inc}"')
+        lines.append(f'    "{inc_p}"')
     if spec.yacc_sources or spec.lex_sources:
-        lines.append(f"    ${{_FBSD_{safe_id.upper()}_CODEGEN_INC}}")
+        lines.append(f"    ${{_FBSD_{upper_id}_CODEGEN_INC}}")
     lines.extend(
         [
             f'    "{gen_inc_posix}"',
@@ -461,6 +508,25 @@ def render_per_binary_cmakelists(
                 "endif()",
             ]
         )
+    if spec.is_cxx:
+        lines.extend(
+            [
+                'set(_CXX_PREINC "${FREEBSD_GEN_DIR}/include/freebsd_cxx_compat_preinclude.h")',
+                'if(NOT FREEBSD_TARGET_DOS AND EXISTS "${_CXX_PREINC}")',
+                "    if(MSVC)",
+                (
+                    "        target_compile_options(${_FBSD_TARGET} PRIVATE "
+                    '"$<$<COMPILE_LANGUAGE:CXX>:/FI${_CXX_PREINC}>")'
+                ),
+                "    else()",
+                (
+                    "        target_compile_options(${_FBSD_TARGET} PRIVATE "
+                    '"$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${_CXX_PREINC}>")'
+                ),
+                "    endif()",
+                "endif()",
+            ]
+        )
     msvc_cxx_opt = '"$<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>" ' if spec.is_cxx else ""
     msvc_c_opt = '"$<$<COMPILE_LANGUAGE:C>:/Zc:__STDC__>" ' if spec.prog == "vacation" else ""
     lines.extend(
@@ -564,18 +630,35 @@ def render_per_binary_cmakelists(
         )
 
     for alias in spec.links:
-        lines.extend(
-            [
-                "add_custom_command(TARGET ${_FBSD_TARGET} POST_BUILD",
-                '    COMMAND "${CMAKE_COMMAND}" -E copy_if_different',
-                '        "$<TARGET_FILE:${_FBSD_TARGET}>"',
-                (
-                    f'        "$<TARGET_FILE_DIR:${{_FBSD_TARGET}}>/'
-                    f'{alias}${{CMAKE_EXECUTABLE_SUFFIX}}"'
-                ),
-                ")",
-            ]
-        )
+        alias_dos = dos_8_3_stem(alias)
+        if alias_dos == alias:
+            lines.extend(
+                [
+                    "add_custom_command(TARGET ${_FBSD_TARGET} POST_BUILD",
+                    '    COMMAND "${CMAKE_COMMAND}" -E copy_if_different',
+                    '        "$<TARGET_FILE:${_FBSD_TARGET}>"',
+                    (
+                        f'        "$<TARGET_FILE_DIR:${{_FBSD_TARGET}}>/'
+                        f'{alias}${{CMAKE_EXECUTABLE_SUFFIX}}"'
+                    ),
+                    ")",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "if(NOT FREEBSD_TARGET_DOS)",
+                    "    add_custom_command(TARGET ${_FBSD_TARGET} POST_BUILD",
+                    '        COMMAND "${CMAKE_COMMAND}" -E copy_if_different',
+                    '            "$<TARGET_FILE:${_FBSD_TARGET}>"',
+                    (
+                        f'            "$<TARGET_FILE_DIR:${{_FBSD_TARGET}}>/'
+                        f'{alias}${{CMAKE_EXECUTABLE_SUFFIX}}"'
+                    ),
+                    "    )",
+                    "endif()",
+                ]
+            )
 
     lines.extend(
         [
@@ -599,10 +682,16 @@ def render_per_binary_cmakelists(
             "",
             "if(_FBSD_STANDALONE_BINARY)",
             "    include(CTest)",
-            "    if(BUILD_TESTING AND NOT FREEBSD_TARGET_DOS)",
-            f"        add_test(NAME {safe_id}_exists",
-            '            COMMAND "${CMAKE_COMMAND}" -E true',
-            "        )",
+            "    if(BUILD_TESTING)",
+            "        if(FREEBSD_TARGET_DOS)",
+            f"            add_test(NAME t_{dos_stem}",
+            '                COMMAND "${CMAKE_COMMAND}" -E true',
+            "            )",
+            "        else()",
+            f"            add_test(NAME {safe_id}_exists",
+            '                COMMAND "${CMAKE_COMMAND}" -E true',
+            "            )",
+            "        endif()",
             "    endif()",
             f'    set(CPACK_PACKAGE_NAME "freebsd-usr-bin-{spec.prog}")',
             '    set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")',

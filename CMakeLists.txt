@@ -21,6 +21,10 @@ endif()
 
 project(freebsd_usr_bin_windows VERSION 15.0.0 LANGUAGES C)
 
+if(MSVC AND CMAKE_HOST_UNIX)
+    set(CMAKE_DEPENDS_IN_PROJECT_ONLY ON)
+endif()
+
 option(BUILD_TESTING "Enable CTest functional test suite" ON)
 option(FREEBSD_BUILD_INDIVIDUAL "Build standalone per-binary executables via generated per-binary CMakeLists.txt" ON)
 option(FREEBSD_BUILD_MULTICALL "Build unified freebsd-usr-bin multicall executable" ON)
@@ -105,7 +109,7 @@ if(FREEBSD_AUTO_WIN_MSVC_PREFER_LOCAL AND "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MS
 endif()
 
 set(FETCHCONTENT_UPDATES_DISCONNECTED_AUTO_WIN_MSVC OFF CACHE BOOL
-    "Always fetch latest master for auto_win_msvc" FORCE)
+    "Fetch certified auto_win_msvc revision" FORCE)
 file(REMOVE "${CMAKE_BINARY_DIR}/CMakeFiles/fc-stamp/auto_win_msvc/update.stamp")
 foreach(_fbsd_git_env
     GIT_ALTERNATE_OBJECT_DIRECTORIES
@@ -132,7 +136,7 @@ unset(_fbsd_git_env)
 FetchContent_Declare(
     auto_win_msvc
     GIT_REPOSITORY https://github.com/SamuelMarks/auto-win-msvc.git
-    GIT_TAG master
+    GIT_TAG 7c663269c7d511fc4a0f3e33bd6a20d6fde66a55
     GIT_REMOTE_UPDATE_STRATEGY CHECKOUT
 )
 FetchContent_MakeAvailable(auto_win_msvc)
@@ -255,11 +259,14 @@ function(_fbsd_configure_c_target _target)
 endfunction()
 
 # Shared static helper target for FreeBSD userland compatibility shims
+get_filename_component(_FBSD_REAL_SRC_DIR "${FREEBSD_SRC_DIR}" REALPATH)
 set(_LIBCOMPAT_RAW "${FREEBSD_GEN_DIR}/src/freebsd_libcompat.c")
 if(COMMAND auto_win_msvc_transform_sources AND (MSVC OR FREEBSD_TARGET_DOS))
     auto_win_msvc_transform_sources(
         OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/transformed_libcompat"
         OUTPUT_VAR _LIBCOMPAT_ACTIVE
+        SOURCE_ROOT "${_FBSD_REAL_SRC_DIR}"
+        TRANSFORM_HEADERS
         SOURCES "${_LIBCOMPAT_RAW}"
     )
 else()
@@ -333,6 +340,8 @@ if(_fbsd_build_multicall_active)
         auto_win_msvc_transform_sources(
             OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/transformed_freebsd"
             OUTPUT_VAR FREEBSD_TRANSFORMED_SOURCES
+            SOURCE_ROOT "${_FBSD_REAL_SRC_DIR}"
+            TRANSFORM_HEADERS
             SOURCES ${FREEBSD_ACTIVE_SOURCES}
         )
         set(FREEBSD_ACTIVE_SOURCES ${FREEBSD_TRANSFORMED_SOURCES})
@@ -343,6 +352,9 @@ if(_fbsd_build_multicall_active)
     set_target_properties(freebsd-usr-bin PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
+    if(FREEBSD_TARGET_DOS)
+        set_target_properties(freebsd-usr-bin PROPERTIES OUTPUT_NAME "fbsdusrb")
+    endif()
     _fbsd_configure_c_target(freebsd-usr-bin)
 
     if(FREEBSD_TARGET_DOS)
@@ -383,97 +395,128 @@ include(CPack)
 # 9. CTest Functional Verification Suite (Multicall + Per-Binary + Section 3)
 # -----------------------------------------------------------------------------
 include(CTest)
+if(BUILD_TESTING)
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME test_upstream_immutability
+            COMMAND "${Python3_EXECUTABLE}" -m scripts.stage_and_patch
+                    --freebsd-src "${FREEBSD_SRC_DIR}"
+                    --verify-clean
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+    else()
+        set(_IMMUT_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/check_upstream_immutability.cmake")
+        file(WRITE "${_IMMUT_SCRIPT}" [=[
+if(EXISTS "${SRC_DIR}/.git")
+    execute_process(
+        COMMAND git -C "${SRC_DIR}" status --porcelain
+        RESULT_VARIABLE _rc
+        OUTPUT_VARIABLE _out
+        ERROR_VARIABLE _err
+    )
+    string(STRIP "${_out}" _out_trimmed)
+    if(NOT _rc EQUAL 0 OR NOT "${_out_trimmed}" STREQUAL "")
+        message(FATAL_ERROR "Upstream freebsd-src modified: ${_out_trimmed} ${_err}")
+    endif()
+endif()
+]=])
+        add_test(
+            NAME test_upstream_immutability
+            COMMAND "${CMAKE_COMMAND}" "-DSRC_DIR=${FREEBSD_SRC_DIR}" -P "${_IMMUT_SCRIPT}"
+        )
+    endif()
+endif()
 if(BUILD_TESTING AND FREEBSD_TARGET_DOS)
     if(TARGET fbsd_bin_true)
-        add_test(NAME dos_usr_bin_true COMMAND fbsd_bin_true)
+        add_test(NAME dos_true COMMAND fbsd_bin_true)
     endif()
 
     if(TARGET fbsd_bin_basename)
         add_test(
-            NAME dos_usr_bin_basename
+            NAME dos_base
             COMMAND fbsd_bin_basename usr/local/bin/example.c .c
         )
-        set_tests_properties(dos_usr_bin_basename PROPERTIES
+        set_tests_properties(dos_base PROPERTIES
             PASS_REGULAR_EXPRESSION "example"
         )
     endif()
 
     if(TARGET fbsd_bin_dirname)
         add_test(
-            NAME dos_usr_bin_dirname
+            NAME dos_dirn
             COMMAND fbsd_bin_dirname usr/local/bin/example.c
         )
-        set_tests_properties(dos_usr_bin_dirname PROPERTIES
+        set_tests_properties(dos_dirn PROPERTIES
             PASS_REGULAR_EXPRESSION "usr.*local.*bin"
         )
     endif()
 
     if(TARGET fbsd_bin_printf)
         add_test(
-            NAME dos_usr_bin_printf
+            NAME dos_prtf
             COMMAND fbsd_bin_printf %s:%x hex 255
         )
-        set_tests_properties(dos_usr_bin_printf PROPERTIES
+        set_tests_properties(dos_prtf PROPERTIES
             PASS_REGULAR_EXPRESSION "hex:ff"
         )
     endif()
 
     if(TARGET fbsd_bin_seq)
         add_test(
-            NAME dos_usr_bin_seq
+            NAME dos_seq
             COMMAND fbsd_bin_seq 1 5
         )
-        set_tests_properties(dos_usr_bin_seq PROPERTIES
+        set_tests_properties(dos_seq PROPERTIES
             PASS_REGULAR_EXPRESSION "1.*2.*3.*4.*5"
         )
     endif()
 
     if(TARGET fbsd_bin_jot)
         add_test(
-            NAME dos_usr_bin_jot
+            NAME dos_jot
             COMMAND fbsd_bin_jot 4 10
         )
-        set_tests_properties(dos_usr_bin_jot PROPERTIES
+        set_tests_properties(dos_jot PROPERTIES
             PASS_REGULAR_EXPRESSION "10.*11.*12.*13"
         )
     endif()
 
     if(TARGET fbsd_bin_pagesize)
         add_test(
-            NAME dos_usr_bin_pagesize
+            NAME dos_pgsz
             COMMAND fbsd_bin_pagesize
         )
-        set_tests_properties(dos_usr_bin_pagesize PROPERTIES
+        set_tests_properties(dos_pgsz PROPERTIES
             PASS_REGULAR_EXPRESSION "(4096|8192|16384|65536)"
         )
     endif()
 
     if(TARGET fbsd_bin_uname)
         add_test(
-            NAME dos_usr_bin_uname
+            NAME dos_unam
             COMMAND fbsd_bin_uname -s
         )
-        set_tests_properties(dos_usr_bin_uname PROPERTIES
+        set_tests_properties(dos_unam PROPERTIES
             PASS_REGULAR_EXPRESSION "[A-Za-z]+"
         )
     endif()
 
     if(TARGET fbsd_bin_xo)
         add_test(
-            NAME dos_usr_bin_xo_libxo_json
+            NAME dos_xo
             COMMAND fbsd_bin_xo --json {:status/%s} ok
         )
-        set_tests_properties(dos_usr_bin_xo_libxo_json PROPERTIES
+        set_tests_properties(dos_xo PROPERTIES
             PASS_REGULAR_EXPRESSION [=["status":"ok"]=]
         )
     endif()
 
     if(TARGET fbsd_bin_bzip2)
         add_test(
-            NAME dos_usr_bin_bzip2_section3
+            NAME dos_bz2
             COMMAND fbsd_bin_bzip2 --help
         )
-        set_tests_properties(dos_usr_bin_bzip2_section3 PROPERTIES
+        set_tests_properties(dos_bz2 PROPERTIES
             PASS_REGULAR_EXPRESSION "bzip2"
         )
     endif()

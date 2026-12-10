@@ -139,24 +139,6 @@ if(DEFINED FREEBSD_REQUIRED_SECTION3_LIBS AND NOT "${FREEBSD_REQUIRED_SECTION3_L
 endif()
 
 # -----------------------------------------------------------------------------
-# _fbsd_resolve_staged_or_upstream(<out_var> <rel_path>)
-#
-# Resolves <rel_path> to ${FREEBSD_GEN_DIR}/staged_src/<rel_path> if a
-# declarative patch was applied, otherwise ${FREEBSD_SRC_DIR}/<rel_path>.
-#
-# Arguments:
-#   _out_var  : Variable in PARENT_SCOPE receiving the resolved source path.
-#   _rel_path : Path relative to upstream freebsd-src root.
-# -----------------------------------------------------------------------------
-function(_fbsd_resolve_staged_or_upstream _out_var _rel_path)
-    if(EXISTS "${_FBSD_GEN_BASE}/staged_src/${_rel_path}")
-        set(${_out_var} "${_FBSD_GEN_BASE}/staged_src/${_rel_path}" PARENT_SCOPE)
-    else()
-        set(${_out_var} "${FREEBSD_SRC_DIR}/${_rel_path}" PARENT_SCOPE)
-    endif()
-endfunction()
-
-# -----------------------------------------------------------------------------
 # freebsd_add_section3_library(
 #     <target>
 #     OUTPUT_NAME     <name>
@@ -202,14 +184,38 @@ function(freebsd_add_section3_library _TARGET)
         list(APPEND _S3_RAW_SRCS "${_FBSD_GEN_BASE}/src/freebsd_libcompat.c")
     endif()
 
+    set(_S3_XFORM_DIR "${CMAKE_BINARY_DIR}/transformed_s3_${_TARGET}")
+    get_filename_component(_S3_REAL_SRC_DIR "${FREEBSD_SRC_DIR}" REALPATH)
+    set(_S3_REAL_RAW_SRCS "")
+    foreach(_s3_src IN LISTS _S3_RAW_SRCS)
+        if(EXISTS "${_s3_src}")
+            get_filename_component(_s3_src_real "${_s3_src}" REALPATH)
+            list(APPEND _S3_REAL_RAW_SRCS "${_s3_src_real}")
+        else()
+            list(APPEND _S3_REAL_RAW_SRCS "${_s3_src}")
+        endif()
+    endforeach()
+    set(_S3_REAL_INCLUDES "")
+    foreach(_s3_inc IN LISTS ARG_INCLUDES)
+        if(EXISTS "${_s3_inc}")
+            get_filename_component(_s3_inc_real "${_s3_inc}" REALPATH)
+            list(APPEND _S3_REAL_INCLUDES "${_s3_inc_real}")
+        else()
+            list(APPEND _S3_REAL_INCLUDES "${_s3_inc}")
+        endif()
+    endforeach()
+
     if((MSVC OR FREEBSD_TARGET_DOS) AND COMMAND auto_win_msvc_transform_sources)
         auto_win_msvc_transform_sources(
-            OUTPUT_DIR "${CMAKE_BINARY_DIR}/transformed_s3_${_TARGET}"
+            OUTPUT_DIR "${_S3_XFORM_DIR}"
             OUTPUT_VAR _ACTIVE_S3_SRCS
-            SOURCES ${_S3_RAW_SRCS}
+            SOURCE_ROOT "${_S3_REAL_SRC_DIR}"
+            TRANSFORM_HEADERS
+            INCLUDE_DIRS ${_S3_REAL_INCLUDES}
+            SOURCES ${_S3_REAL_RAW_SRCS}
         )
     else()
-        set(_ACTIVE_S3_SRCS ${_S3_RAW_SRCS})
+        set(_ACTIVE_S3_SRCS ${_S3_REAL_RAW_SRCS})
     endif()
 
     add_library(${_TARGET} ${_LIB_TYPE})
@@ -246,8 +252,17 @@ EXPORTS
         set_target_properties(${_TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     endif()
 
+    set(_S3_ORDERED_INCS "${_S3_XFORM_DIR}")
+    foreach(_s3_inc IN LISTS _S3_REAL_INCLUDES)
+        string(FIND "${_s3_inc}/" "${_S3_REAL_SRC_DIR}/" _s3_pos)
+        if(_s3_pos EQUAL 0)
+            file(RELATIVE_PATH _s3_rel_inc "${_S3_REAL_SRC_DIR}" "${_s3_inc}")
+            list(APPEND _S3_ORDERED_INCS "${_S3_XFORM_DIR}/${_s3_rel_inc}")
+        endif()
+        list(APPEND _S3_ORDERED_INCS "${_s3_inc}")
+    endforeach()
     target_include_directories(${_TARGET} BEFORE PUBLIC
-        ${ARG_INCLUDES}
+        ${_S3_ORDERED_INCS}
         "${_FBSD_S3_GEN_DIR}/include"
     )
     if(EXISTS "${_FBSD_GEN_BASE}/include")
@@ -637,8 +652,18 @@ _fbsd_define_portable_s3_unit(fbsd_libsbuf "fbsd_sbuf" "sys/sbuf.h"
 #include <sys/types.h>
 #define SBUF_FIXEDLEN   0x00000000
 #define SBUF_AUTOEXTEND 0x00000001
-struct sbuf;
 typedef int (sbuf_drain_func)(void *, const char *, int);
+struct sbuf {
+    char *buf;
+    size_t len;
+    size_t cap;
+    int dyn_struct;
+    int dyn_buf;
+    int finished;
+    int err;
+    sbuf_drain_func *drain_fn;
+    void *drain_arg;
+};
 struct sbuf *sbuf_new(struct sbuf *s, char *buf, int length, int flags);
 struct sbuf *sbuf_new_auto(void);
 void sbuf_clear(struct sbuf *s);
@@ -664,17 +689,6 @@ void sbuf_delete(struct sbuf *s);
 #include <stdlib.h>
 #include <string.h>
 #include "sys/sbuf.h"
-struct sbuf {
-    char *buf;
-    size_t len;
-    size_t cap;
-    int dyn_struct;
-    int dyn_buf;
-    int finished;
-    int err;
-    sbuf_drain_func *drain_fn;
-    void *drain_arg;
-};
 static int sbuf_reserve(struct sbuf *s, size_t extra) {
     if (s->len + extra + 1 > s->cap) {
         size_t ncap;
@@ -811,10 +825,9 @@ int fbsd_humanize_number(char *buf, size_t len, int64_t bytes, const char *suffi
 
 set(_XO_DIR "${FREEBSD_SRC_DIR}/contrib/libxo/libxo")
 if(EXISTS "${_XO_DIR}/libxo.c" AND EXISTS "${FREEBSD_SRC_DIR}/lib/libxo/libxo/xo_config.h")
-    _fbsd_resolve_staged_or_upstream(_XO_SYSLOG_C "contrib/libxo/libxo/xo_syslog.c")
     freebsd_add_section3_library(fbsd_libxo
         OUTPUT_NAME "fbsd_xo"
-        SOURCES "${_XO_DIR}/libxo.c" "${_XO_DIR}/xo_encoder.c" "${_XO_SYSLOG_C}"
+        SOURCES "${_XO_DIR}/libxo.c" "${_XO_DIR}/xo_encoder.c" "${_XO_DIR}/xo_syslog.c"
         INCLUDES "${_FBSD_GEN_BASE}/include/libxo" "${_XO_DIR}" "${FREEBSD_SRC_DIR}/lib/libxo" "${FREEBSD_SRC_DIR}/lib/libxo/libxo"
         DEFINES "dlfunc=dlsym" "__isthreaded=0"
         DATA_EXPORTS xo_version xo_version_extra
@@ -974,28 +987,14 @@ endif()
 
 set(_PKGCONF_DIR "${FREEBSD_SRC_DIR}/contrib/pkgconf")
 if(EXISTS "${_PKGCONF_DIR}/libpkgconf/libpkgconf.h" AND EXISTS "${_FBSD_CODEGEN_DIR}/pkgconf/libpkgconf/config.h")
-    file(GLOB _PKGCONF_RAW_SRCS "${_PKGCONF_DIR}/libpkgconf/*.c")
-    set(_PKGCONF_SRCS "")
-    foreach(_pc_raw ${_PKGCONF_RAW_SRCS})
-        get_filename_component(_pc_name "${_pc_raw}" NAME)
-        _fbsd_resolve_staged_or_upstream(_pc_src "contrib/pkgconf/libpkgconf/${_pc_name}")
-        list(APPEND _PKGCONF_SRCS "${_pc_src}")
-    endforeach()
-    set(_PKGCONF_INCS "${_FBSD_CODEGEN_DIR}/pkgconf")
-    if(EXISTS "${_FBSD_GEN_BASE}/staged_src/contrib/pkgconf/libpkgconf/libpkgconf.h")
-        list(APPEND _PKGCONF_INCS
-            "${_FBSD_GEN_BASE}/staged_src/contrib/pkgconf"
-            "${_FBSD_GEN_BASE}/staged_src/contrib/pkgconf/libpkgconf"
-        )
-    endif()
-    list(APPEND _PKGCONF_INCS "${_PKGCONF_DIR}" "${_PKGCONF_DIR}/libpkgconf")
-    _fbsd_resolve_staged_or_upstream(_PKGCONF_PUB_HDR "contrib/pkgconf/libpkgconf/libpkgconf.h")
+    file(GLOB _PKGCONF_SRCS "${_PKGCONF_DIR}/libpkgconf/*.c")
+    set(_PKGCONF_INCS "${_FBSD_CODEGEN_DIR}/pkgconf" "${_PKGCONF_DIR}" "${_PKGCONF_DIR}/libpkgconf")
     freebsd_add_section3_library(fbsd_libpkgconf
         OUTPUT_NAME "fbsd_pkgconf"
         SOURCES ${_PKGCONF_SRCS}
         INCLUDES ${_PKGCONF_INCS}
         DEFINES PKGCONFIG_IS_STATIC=1
-        PUBLIC_HEADERS "${_PKGCONF_PUB_HDR}"
+        PUBLIC_HEADERS "${_PKGCONF_DIR}/libpkgconf/libpkgconf.h"
     )
     if(TARGET fbsd_libpkgconf)
         target_compile_definitions(fbsd_libpkgconf PUBLIC PKGCONFIG_IS_STATIC=1)
@@ -1060,13 +1059,12 @@ if(EXISTS "${_FILE_DIR}/magic.c" AND EXISTS "${_FBSD_CODEGEN_DIR}/libmagic/magic
     if(EXISTS "${_FILE_DIR}/swap.c")
         list(APPEND _MAGIC_SRCS "${_FILE_DIR}/swap.c")
     endif()
-    _fbsd_resolve_staged_or_upstream(_MAGIC_READCDF_C "contrib/file/src/readcdf.c")
-    list(APPEND _MAGIC_SRCS "${_MAGIC_READCDF_C}")
+    list(APPEND _MAGIC_SRCS "${_FILE_DIR}/readcdf.c")
     freebsd_add_section3_library(fbsd_libmagic
         OUTPUT_NAME "fbsd_magic"
         SOURCES ${_MAGIC_SRCS}
         INCLUDES "${_FBSD_CODEGEN_DIR}/libmagic" "${_FILE_DIR}"
-        DEFINES HAVE_CONFIG_H=1
+        DEFINES HAVE_CONFIG_H=1 FBSD_LIBMAGIC_BUILD=1
         LIBS fbsd_libz fbsd_libbz2 fbsd_liblzma fbsd_libzstd $<$<BOOL:${WIN32}>:shlwapi>
         PUBLIC_HEADERS "${_FBSD_CODEGEN_DIR}/libmagic/magic.h"
     )
@@ -1085,16 +1083,10 @@ endif()
 set(_ELFTC_DIR "${FREEBSD_SRC_DIR}/contrib/elftoolchain")
 if(EXISTS "${_ELFTC_DIR}/libelf/libelf.h" AND EXISTS "${_FBSD_CODEGEN_DIR}/elftoolchain/gensrcs/libelf_fsize.c")
     file(GLOB _ELFTC_ELF_C "${_ELFTC_DIR}/libelf/*.c")
-    list(FILTER _ELFTC_ELF_C EXCLUDE REGEX [=[libelf_align\.c$]=])
-    _fbsd_resolve_staged_or_upstream(_ELFTC_ALIGN_C "contrib/elftoolchain/libelf/libelf_align.c")
-    list(APPEND _ELFTC_ELF_C "${_ELFTC_ALIGN_C}")
     file(GLOB _ELFTC_TC_C "${_ELFTC_DIR}/libelftc/*.c")
     list(FILTER _ELFTC_TC_C EXCLUDE REGEX [=[elftc_version\.c$]=])
     file(GLOB _ELFTC_DW_C "${_ELFTC_DIR}/libdwarf/*.c")
     list(FILTER _ELFTC_DW_C EXCLUDE REGEX [=[zlib_stub\.c$]=])
-    list(FILTER _ELFTC_DW_C EXCLUDE REGEX [=[libdwarf_lineno\.c$]=])
-    _fbsd_resolve_staged_or_upstream(_ELFTC_DW_LINENO_C "contrib/elftoolchain/libdwarf/libdwarf_lineno.c")
-    list(APPEND _ELFTC_DW_C "${_ELFTC_DW_LINENO_C}")
     file(GLOB _ELFTC_PE_C "${_ELFTC_DIR}/libpe/*.c")
     file(GLOB _ELFTC_M4_C "${_FBSD_CODEGEN_DIR}/elftoolchain/gensrcs/*.c")
     freebsd_add_section3_library(fbsd_libelftc
@@ -1121,7 +1113,6 @@ endif()
 
 set(_FETCH_DIR "${FREEBSD_SRC_DIR}/lib/libfetch")
 if(EXISTS "${_FETCH_DIR}/fetch.c" AND EXISTS "${_FBSD_CODEGEN_DIR}/libfetch/ftperr.h")
-    _fbsd_resolve_staged_or_upstream(_FETCH_FTP_C "lib/libfetch/ftp.c")
     set(_FETCH_PUB_HDR "${_FETCH_DIR}/fetch.h")
     if(EXISTS "${_FBSD_CODEGEN_DIR}/libfetch/fetch.h")
         set(_FETCH_PUB_HDR "${_FBSD_CODEGEN_DIR}/libfetch/fetch.h")
@@ -1129,7 +1120,7 @@ if(EXISTS "${_FETCH_DIR}/fetch.c" AND EXISTS "${_FBSD_CODEGEN_DIR}/libfetch/ftpe
     freebsd_add_section3_library(fbsd_libfetch
         OUTPUT_NAME "fbsd_fetch"
         SOURCES "${_FETCH_DIR}/fetch.c" "${_FETCH_DIR}/common.c"
-                "${_FETCH_FTP_C}" "${_FETCH_DIR}/http.c" "${_FETCH_DIR}/file.c"
+                "${_FETCH_DIR}/ftp.c" "${_FETCH_DIR}/http.c" "${_FETCH_DIR}/file.c"
         INCLUDES "${_FBSD_CODEGEN_DIR}/libfetch" "${_FETCH_DIR}"
         DEFINES FTP_COMBINE_CWDS=1
         LIBS fbsd_libmd
@@ -1249,9 +1240,6 @@ endif()
 set(_BSDDLG_DIR "${FREEBSD_SRC_DIR}/contrib/bsddialog/lib")
 if(EXISTS "${_BSDDLG_DIR}/bsddialog.h" AND EXISTS "${_FBSD_CODEGEN_DIR}/ncurses/curses.h")
     file(GLOB _BSDDLG_SRCS "${_BSDDLG_DIR}/*.c")
-    list(FILTER _BSDDLG_SRCS EXCLUDE REGEX [=[menubox\.c$]=])
-    _fbsd_resolve_staged_or_upstream(_BSDDLG_MENUBOX_C "contrib/bsddialog/lib/menubox.c")
-    list(APPEND _BSDDLG_SRCS "${_BSDDLG_MENUBOX_C}")
     freebsd_add_section3_library(fbsd_libbsddialog
         OUTPUT_NAME "fbsd_bsddialog"
         SOURCES ${_BSDDLG_SRCS}

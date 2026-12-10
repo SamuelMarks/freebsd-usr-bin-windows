@@ -271,7 +271,22 @@ def test_emit_all_codegen_helpers_full_and_minimal(tmp_path: Path) -> None:
     iconv_dir.mkdir(parents=True)
     (iconv_dir / "citrus_hash.h").write_text(f"#define CITRUS_HASH 1{LF}", encoding="utf-8")
 
+    localedef_boot = full_src / "usr.bin" / "localedef" / "bootstrap"
+    localedef_boot.mkdir(parents=True)
+    (localedef_boot / "_ctype.h").write_text(f"/* skip */{LF}", encoding="utf-8")
+    (localedef_boot / "ctype.h").write_text(f"/* skip */{LF}", encoding="utf-8")
+    (localedef_boot / "limits.h").write_text(f"/* skip */{LF}", encoding="utf-8")
+    (localedef_boot / "collate.h").write_text(
+        f'#include "../../../lib/libc/locale/collate.h"{LF}',
+        encoding="utf-8",
+    )
+
     full_emitted = emit_all_codegen_helpers(full_src, tmp_path / "full_gen")
+    assert "codegen/localedef/_ctype.h" in full_emitted
+    assert "codegen/localedef/collate.h" in full_emitted
+    assert "codegen/localedef/ctype.h" not in full_emitted
+    assert "codegen/chpass/grp.h" in full_emitted
+    assert "codegen/chpass/fbsd_chpass_atot.c" in full_emitted
     assert "codegen/libfetch/ftperr.h" in full_emitted
     assert "codegen/libfetch/httperr.h" in full_emitted
     assert "codegen/libfetch/fetch.h" in full_emitted

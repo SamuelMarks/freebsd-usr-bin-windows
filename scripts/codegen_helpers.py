@@ -1142,15 +1142,166 @@ def emit_compile_et_headers(out_dir: Path) -> dict[str, Path]:
             "",
         ]
     )
-    parse_h = (
-        f"#ifndef FBSD_COMPILE_ET_PARSE_H_{LF}#define FBSD_COMPILE_ET_PARSE_H_{LF}"
-        f'#include "parse.tab.h"{LF}#endif{LF}'
+    parse_h = LF.join(
+        [
+            "#ifndef FBSD_COMPILE_ET_PARSE_H_",
+            "#define FBSD_COMPILE_ET_PARSE_H_",
+            "#if !defined(YYBYACC) && !defined(YYBISON)",
+            "#define yyparse fbsd_et_hide_yyparse",
+            '#include "parse.tab.h"',
+            "#undef yyparse",
+            "#ifdef YYDEBUG",
+            "#undef YYDEBUG",
+            "#endif",
+            "#else",
+            '#include "parse.tab.h"',
+            "#endif",
+            "#endif",
+            "",
+        ]
     )
     emitted: dict[str, Path] = {}
     for name, txt in (("getarg.h", getarg_h), ("roken.h", roken_h), ("parse.h", parse_h)):
         dst = (out_dir / name).resolve()
         write_text_if_changed(dst, txt)
         emitted[name] = dst
+    return emitted
+
+
+def emit_localedef_bootstrap_headers(freebsd_src: Path, out_dir: Path) -> dict[str, Path]:
+    """Emit portable out-of-tree ``localedef`` bootstrap headers without ``#include_next``.
+
+    Stages non-standard ``usr.bin/localedef/bootstrap`` headers into ``out_dir``
+    while omitting ``ctype.h`` and ``limits.h`` (whose ``#include_next``
+    directives fail on MSVC and OpenWatcom) and emitting a self-contained
+    FreeBSD ``_ctype.h`` bitmask table.
+
+    Args:
+        freebsd_src: Root path of ``../freebsd-src``.
+        out_dir: Destination ``codegen/localedef`` directory.
+
+    Returns:
+        Mapping of relative artifact names to written ``Path`` objects.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    emitted: dict[str, Path] = {}
+    ctype_priv_h = LF.join(
+        [
+            "#ifndef FBSD_LOCALEDEF_UNDERSCORE_CTYPE_H_",
+            "#define FBSD_LOCALEDEF_UNDERSCORE_CTYPE_H_",
+            "#ifndef __FreeBSD__",
+            "typedef int __ct_rune_t;",
+            "typedef __ct_rune_t __rune_t;",
+            "typedef __ct_rune_t __wint_t;",
+            "#endif",
+            "#ifdef __isctype",
+            "#undef __isctype",
+            "#endif",
+            "#define _CTYPE_A   0x00000100L",
+            "#define _CTYPE_C   0x00000200L",
+            "#define _CTYPE_D   0x00000400L",
+            "#define _CTYPE_G   0x00000800L",
+            "#define _CTYPE_L   0x00001000L",
+            "#define _CTYPE_P   0x00002000L",
+            "#define _CTYPE_S   0x00004000L",
+            "#define _CTYPE_U   0x00008000L",
+            "#define _CTYPE_X   0x00010000L",
+            "#define _CTYPE_B   0x00020000L",
+            "#define _CTYPE_R   0x00040000L",
+            "#define _CTYPE_I   0x00080000L",
+            "#define _CTYPE_T   0x00100000L",
+            "#define _CTYPE_Q   0x00200000L",
+            "#define _CTYPE_N   0x00400000L",
+            "#define _CTYPE_SW0 0x20000000L",
+            "#define _CTYPE_SW1 0x40000000L",
+            "#define _CTYPE_SW2 0x80000000L",
+            "#define _CTYPE_SW3 0xc0000000L",
+            "#define _CTYPE_SWM 0xe0000000L",
+            "#define _CTYPE_SWS 30",
+            "#endif",
+            "",
+        ]
+    )
+    ctype_dst = (out_dir / "_ctype.h").resolve()
+    write_text_if_changed(ctype_dst, ctype_priv_h)
+    emitted["_ctype.h"] = ctype_dst
+
+    boot_dir = freebsd_src / "usr.bin" / "localedef" / "bootstrap"
+    if boot_dir.is_dir():
+        srctop_posix = freebsd_src.resolve().as_posix()
+        for hdr_file in sorted(boot_dir.glob("*.h")):
+            if hdr_file.name in ("_ctype.h", "ctype.h", "limits.h"):
+                continue
+            txt = hdr_file.read_text(encoding="utf-8", errors="ignore").replace(
+                '"../../../lib/',
+                f'"{srctop_posix}/lib/',
+            )
+            dst = (out_dir / hdr_file.name).resolve()
+            write_text_if_changed(dst, txt)
+            emitted[hdr_file.name] = dst
+    return emitted
+
+
+def emit_chpass_sources(out_dir: Path) -> dict[str, Path]:
+    """Emit ``grp.h`` and ``fbsd_chpass_atot.c`` bridging ``long`` ``pw_change`` to ``time_t``.
+
+    Args:
+        out_dir: Destination ``codegen/chpass`` directory.
+
+    Returns:
+        Mapping of relative artifact names to written ``Path`` objects.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    grp_h = LF.join(
+        [
+            "#ifndef FBSD_CHPASS_GRP_SHIM_H_",
+            "#define FBSD_CHPASS_GRP_SHIM_H_",
+            "#if !defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__) "
+            "&& defined(__has_include_next)",
+            "#if __has_include_next(<grp.h>)",
+            "#include_next <grp.h>",
+            "#define _FBSD_CHPASS_NATIVE_GRP_H 1",
+            "#endif",
+            "#endif",
+            "#ifndef _FBSD_CHPASS_NATIVE_GRP_H",
+            '#include "posix-pwdgrp.h"',
+            "#endif",
+            "#if defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__)",
+            "#include <paths.h>",
+            "#include <pwd.h>",
+            "#include <stdlib.h>",
+            "#include <string.h>",
+            "#include <time.h>",
+            "int fbsd_chpass_atot_pw(char *p, long *store);",
+            "#undef time_t",
+            "#define time_t long",
+            "#define atot fbsd_chpass_atot_pw",
+            "#endif",
+            "#endif",
+            "",
+        ]
+    )
+    atot_c = LF.join(
+        [
+            "#include <stddef.h>",
+            "#include <time.h>",
+            "int atot(char *p, time_t *store);",
+            "int fbsd_chpass_atot_pw(char *p, long *store) {",
+            "    time_t tv = (store != NULL) ? (time_t)*store : (time_t)0;",
+            "    int rc = atot(p, &tv);",
+            "    if (rc == 0 && store != NULL) {",
+            "        *store = (long)tv;",
+            "    }",
+            "    return rc;",
+            "}",
+            "",
+        ]
+    )
+    emitted: dict[str, Path] = {}
+    for fname, content in (("grp.h", grp_h), ("fbsd_chpass_atot.c", atot_c)):
+        dst = (out_dir / fname).resolve()
+        write_text_if_changed(dst, content)
+        emitted[fname] = dst
     return emitted
 
 
@@ -1261,6 +1412,15 @@ def emit_all_codegen_helpers(freebsd_src: Path, generated_dir: Path) -> dict[str
 
     for key, val in emit_compile_et_headers(codegen_root / "compile_et").items():
         emitted[f"codegen/compile_et/{key}"] = val
+
+    for key, val in emit_localedef_bootstrap_headers(
+        freebsd_src,
+        codegen_root / "localedef",
+    ).items():
+        emitted[f"codegen/localedef/{key}"] = val
+
+    for key, val in emit_chpass_sources(codegen_root / "chpass").items():
+        emitted[f"codegen/chpass/{key}"] = val
 
     for key, val in emit_vacation_sources(codegen_root / "vacation").items():
         emitted[f"codegen/vacation/{key}"] = val

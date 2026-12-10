@@ -22,9 +22,9 @@ repos:
       - id: check-case-conflict
       - id: check-merge-conflict
       - id: end-of-file-fixer
-        exclude: '(?i)(\.(cmd|bat|ps1|patch|diff)$)'
+        exclude: '(?i)(\.(cmd|bat|ps1)$)'
       - id: trailing-whitespace
-        exclude: '(?i)(\.(cmd|bat|ps1|patch|diff)$)'
+        exclude: '(?i)(\.(cmd|bat|ps1)$)'
 
   - repo: local
     hooks:
@@ -33,6 +33,18 @@ repos:
         language: fail
         entry: "Direct .c/.h files are forbidden in freebsd-usr-bin-windows; use ../auto-win-msvc or build-time generation."
         files: '(?i)\.(c|h|h\.in)$'
+
+      - id: forbid-patch-and-diff-files
+        name: Forbid .patch and .diff files in freebsd-usr-bin-windows
+        language: fail
+        entry: "Unified diff .patch/.diff files are forbidden in freebsd-usr-bin-windows; use cdd-c-transform or out-of-tree generated shim headers."
+        files: '(?i)\.(patch|diff)$'
+
+      - id: forbid-legacy-patch-hunk
+        name: Forbid legacy unified-diff hunk-patching logic
+        language: pygrep
+        entry: 'Patch[H]unk'
+        exclude: '^(\.pre-commit-config\.yaml|TODO_PLAN\.md)$'
 
       - id: ruff-check
         name: Ruff Linter (D, DOC, ANN, B, E, F, I, UP, W)
