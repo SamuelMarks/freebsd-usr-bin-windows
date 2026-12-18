@@ -136,7 +136,7 @@ unset(_fbsd_git_env)
 FetchContent_Declare(
     auto_win_msvc
     GIT_REPOSITORY https://github.com/SamuelMarks/auto-win-msvc.git
-    GIT_TAG 7c663269c7d511fc4a0f3e33bd6a20d6fde66a55
+    GIT_TAG master
     GIT_REMOTE_UPDATE_STRATEGY CHECKOUT
 )
 FetchContent_MakeAvailable(auto_win_msvc)
@@ -219,6 +219,7 @@ function(_fbsd_configure_c_target _target)
         _GNU_SOURCE=1
         WITHOUT_CAPSICUM=1
         WITHOUT_CASPER=1
+        $<$<AND:$<BOOL:${UNIX}>,$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},FreeBSD>>>:AUTO_WIN_MSVC_BSD_PASSWD=1>
         $<$<BOOL:${FREEBSD_TARGET_DOS}>:__DOS__=1>
         $<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS _CRT_RAND_S _CRT_NONSTDC_NO_DEPRECATE _CRT_NONSTDC_NO_WARNINGS _CRT_STDIO_ISO_WIDE_SPECIFIERS=1>
         $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN NOMINMAX>
@@ -260,13 +261,19 @@ endfunction()
 
 # Shared static helper target for FreeBSD userland compatibility shims
 get_filename_component(_FBSD_REAL_SRC_DIR "${FREEBSD_SRC_DIR}" REALPATH)
+set(_FBSD_XFORM_EXTRA_ARGS "")
+if(NOT WIN32 AND NOT MSVC AND NOT FREEBSD_TARGET_DOS)
+    set(_FBSD_XFORM_EXTRA_ARGS "--bsd-compat" "--passes=macros,gnu,c_lowering,msvc_port")
+endif()
 set(_LIBCOMPAT_RAW "${FREEBSD_GEN_DIR}/src/freebsd_libcompat.c")
-if(COMMAND auto_win_msvc_transform_sources AND (MSVC OR FREEBSD_TARGET_DOS))
+if(COMMAND auto_win_msvc_transform_sources)
     auto_win_msvc_transform_sources(
         OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/transformed_libcompat"
         OUTPUT_VAR _LIBCOMPAT_ACTIVE
         SOURCE_ROOT "${_FBSD_REAL_SRC_DIR}"
         TRANSFORM_HEADERS
+        NO_GLOBAL_INCLUDE_DIRS
+        EXTRA_ARGS ${_FBSD_XFORM_EXTRA_ARGS}
         SOURCES "${_LIBCOMPAT_RAW}"
     )
 else()
@@ -336,12 +343,14 @@ endif()
 if(_fbsd_build_multicall_active)
     set(FREEBSD_ACTIVE_SOURCES ${FREEBSD_MULTICALL_SOURCES})
 
-    if(COMMAND auto_win_msvc_transform_sources AND (MSVC OR FREEBSD_TARGET_DOS))
+    if(COMMAND auto_win_msvc_transform_sources)
         auto_win_msvc_transform_sources(
             OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/transformed_freebsd"
             OUTPUT_VAR FREEBSD_TRANSFORMED_SOURCES
             SOURCE_ROOT "${_FBSD_REAL_SRC_DIR}"
             TRANSFORM_HEADERS
+            NO_GLOBAL_INCLUDE_DIRS
+            EXTRA_ARGS ${_FBSD_XFORM_EXTRA_ARGS}
             SOURCES ${FREEBSD_ACTIVE_SOURCES}
         )
         set(FREEBSD_ACTIVE_SOURCES ${FREEBSD_TRANSFORMED_SOURCES})

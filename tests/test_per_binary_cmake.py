@@ -69,18 +69,29 @@ def test_render_per_binary_cmakelists_variants_and_errors(tmp_path: Path) -> Non
         yacc_sources=(str(rich_y),),
         lex_sources=(str(rich_l),),
         generated_headers=("y.tab.h",),
-        include_dirs=(str(tmp_path / "sub_inc"), str(Path("/tmp"))),
+        include_dirs=(
+            str(tmp_path / "sub_inc"),
+            str(tmp_path / "contrib" / "pkgconf"),
+            str(Path("/tmp")),
+        ),
         compile_defs=("BSD_AR=1", "MAGIC='\"/usr/share/misc/magic\"'", r"RAW\ESC"),
-        raw_libs=("archive", "elftc"),
-        section3_targets=("fbsd_libarchive", "fbsd_libelftc"),
+        raw_libs=("archive", "elftc", "pkgconf"),
+        section3_targets=("fbsd_libarchive", "fbsd_libelftc", "fbsd_libpkgconf"),
         links=("ranlib", "bzip2recover_alias"),
         scripts=(),
     )
     cm_file = generate_per_binary_cmake(rich_spec, tmp_path, tmp_path, tmp_path / "gen")
+    unres_fbsd = tmp_path / "sub_inc" / ".."
+    unres_txt = render_per_binary_cmakelists(rich_spec, tmp_path, unres_fbsd, tmp_path / "gen")
+    assert '"${CMAKE_CURRENT_BINARY_DIR}/transformed_ar/sub_inc"' in unres_txt
     text = cm_file.read_text(encoding="utf-8")
     assert "LANGUAGES C CXX" in text
     assert "freebsd_compile_yacc_lex(" in text
-    assert 'set(FREEBSD_REQUIRED_SECTION3_LIBS "fbsd_libarchive;fbsd_libelftc")' in text
+    assert (
+        'set(FREEBSD_REQUIRED_SECTION3_LIBS "fbsd_libarchive;fbsd_libelftc;fbsd_libpkgconf")'
+        in text
+    )
+    assert '"${CMAKE_BINARY_DIR}/transformed_s3_fbsd_libpkgconf/contrib/pkgconf"' in text
     assert 'set(FREEBSD_GEN_INC "' in text
     assert "$<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS _CRT_RAND_S>" in text
     assert "$<$<BOOL:${MSVC}>:_CRT_RAND_S>" in text
@@ -105,7 +116,11 @@ def test_render_per_binary_cmakelists_variants_and_errors(tmp_path: Path) -> Non
     assert (
         'file(REMOVE "${CMAKE_BINARY_DIR}/CMakeFiles/fc-stamp/auto_win_msvc/update.stamp")' in text
     )
+    assert AUTO_WIN_MSVC_CERTIFIED_TAG == "master"
     assert f"GIT_TAG {AUTO_WIN_MSVC_CERTIFIED_TAG}" in text
+    assert "if(COMMAND auto_win_msvc_transform_sources AND _FBSD_AR_RAW_SOURCES)" in text
+    assert '"--bsd-compat" "--passes=macros,gnu,c_lowering,msvc_port"' in text
+    assert "AUTO_WIN_MSVC_BSD_PASSWD=1" in text
     assert 'SOURCE_ROOT "${_FBSD_REAL_SRC_DIR}"' in text
     assert "TRANSFORM_HEADERS" in text
     assert "freebsd_cxx_compat_preinclude.h" in text
@@ -401,7 +416,7 @@ def test_auto_win_msvc_local_sibling_and_pinned_tag(tmp_path: Path) -> None:
             "https://github.com/SamuelMarks/auto-win-msvc.git",
             remote.resolve().as_posix(),
         )
-        .replace(AUTO_WIN_MSVC_CERTIFIED_TAG, pinned_sha)
+        .replace(f"GIT_TAG {AUTO_WIN_MSVC_CERTIFIED_TAG}", f"GIT_TAG {pinned_sha}")
     )
     cm_file.write_text(patched_cm, encoding="utf-8")
 
@@ -498,6 +513,12 @@ def test_repository_cmake_files_forbid_globals(tmp_path: Path) -> None:
     assert "target_link_options(" in root_text
     assert "target_link_libraries(" in root_text
     assert f"GIT_TAG {AUTO_WIN_MSVC_CERTIFIED_TAG}" in root_text
+    assert "if(COMMAND auto_win_msvc_transform_sources)" in root_text
+    assert "if(COMMAND auto_win_msvc_transform_sources)" in s3_text
+    assert '"--bsd-compat" "--passes=macros,gnu,c_lowering,msvc_port"' in root_text
+    assert '"--bsd-compat" "--passes=macros,gnu,c_lowering,msvc_port"' in s3_text
+    assert "AUTO_WIN_MSVC_BSD_PASSWD=1" in root_text
+    assert "AUTO_WIN_MSVC_BSD_PASSWD=1" in s3_text
     assert "test_upstream_immutability" in root_text
     assert "TRANSFORM_HEADERS" in root_text
     assert "TRANSFORM_HEADERS" in s3_text

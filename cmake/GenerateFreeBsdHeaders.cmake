@@ -668,6 +668,7 @@ static __inline int fbsd_ctzll_compat(unsigned long long v) {
 #define SCM_RIGHTS 0x01
 #endif
 #if defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__)
+#include <sys/wait.h>
 #ifndef WIFEXITED
 #define WIFEXITED(s) (((s) & 0x7f) == 0)
 #endif
@@ -1574,12 +1575,22 @@ static const char *const rlimit_ident[@_fbsd_rlim_nlimits@] = {
 #endif
 #endif
 
+#if defined(AUTO_WIN_MSVC_BSD_PASSWD) && !defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__) && !defined(__FreeBSD__)
+#include <pwd.h>
+#endif
 #include <ctype.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <time.h>
 #include <wctype.h>
-#if defined(FBSD_TR_BUILD) && (defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__))
+#if defined(FBSD_LOCALEDEF_BUILD) && !defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__) && !defined(__FreeBSD__)
+#include <limits.h>
+#include <sys/resource.h>
+#undef COLL_WEIGHTS_MAX
+#define COLL_WEIGHTS_MAX 10
+#define priority fbsd_localedef_priority
+#endif
+#if defined(FBSD_TR_BUILD) && !defined(__FreeBSD__) && !defined(__APPLE__)
 #include <wchar.h>
 static __inline int fbsd_tr_getwchar(void) {
     wint_t wc = getwchar();
@@ -2455,7 +2466,8 @@ static __inline size_t fbsd_wcsftime_compat(
 static __inline void setbuffer(FILE *f, char *b, size_t s) {
     setvbuf(f, b, b ? _IOFBF : _IONBF, s);
 }
-static __inline int cfsetspeed(void *t, unsigned int spd) { (void)t; (void)spd; return 0; }
+struct termios;
+int cfsetspeed(struct termios *, unsigned int);
 #ifdef FBSD_LOCALEDEF_BUILD
 #include <locale.h>
 #include <wchar.h>
@@ -2609,16 +2621,6 @@ static __inline void setusershell(void) {}
 static __inline void endusershell(void) {}
 static __inline char *getusershell(void) { return NULL; }
 static __inline int siginterrupt(int sig, int flag) { (void)sig; (void)flag; return 0; }
-static __inline pid_t fbsd_wait4_compat(pid_t pid, int *status, int options, void *rusage) {
-    (void)pid; (void)options;
-    if (status) *status = 0;
-    if (rusage) memset(rusage, 0, 64);
-    errno = ECHILD;
-    return -1;
-}
-#ifndef wait4
-#define wait4 fbsd_wait4_compat
-#endif
 static __inline int fbsd_mkstemps_compat(char *tmpl, int suffixlen) {
     size_t len;
     int tries;
@@ -2650,7 +2652,7 @@ static __inline char *fbsd_getpass_compat(const char *prompt) {
 #ifndef getpass
 #define getpass fbsd_getpass_compat
 #endif
-static __inline int initgroups(const char *user, gid_t group) { (void)user; (void)group; return 0; }
+int initgroups(const char *, gid_t);
 #ifndef hstrerror
 static __inline const char *fbsd_hstrerror_compat(int err) { (void)err; return "resolver error"; }
 #define hstrerror fbsd_hstrerror_compat

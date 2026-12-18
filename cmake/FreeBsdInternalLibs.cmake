@@ -165,7 +165,7 @@ endif()
 function(freebsd_add_section3_library _TARGET)
     set(options NO_GNU_SOURCE)
     set(oneValueArgs OUTPUT_NAME)
-    set(multiValueArgs SOURCES INCLUDES DEFINES LIBS DATA_EXPORTS PUBLIC_HEADERS)
+    set(multiValueArgs SOURCES INCLUDES PRIVATE_INCLUDES DEFINES LIBS DATA_EXPORTS PUBLIC_HEADERS)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
     _fbsd_should_build_section3("${_TARGET}" _DO_BUILD)
@@ -204,14 +204,29 @@ function(freebsd_add_section3_library _TARGET)
             list(APPEND _S3_REAL_INCLUDES "${_s3_inc}")
         endif()
     endforeach()
+    set(_S3_REAL_PRIV_INCLUDES "")
+    foreach(_s3_inc IN LISTS ARG_PRIVATE_INCLUDES)
+        if(EXISTS "${_s3_inc}")
+            get_filename_component(_s3_inc_real "${_s3_inc}" REALPATH)
+            list(APPEND _S3_REAL_PRIV_INCLUDES "${_s3_inc_real}")
+        else()
+            list(APPEND _S3_REAL_PRIV_INCLUDES "${_s3_inc}")
+        endif()
+    endforeach()
 
-    if((MSVC OR FREEBSD_TARGET_DOS) AND COMMAND auto_win_msvc_transform_sources)
+    if(COMMAND auto_win_msvc_transform_sources)
+        set(_S3_XFORM_EXTRA_ARGS "")
+        if(NOT WIN32 AND NOT MSVC AND NOT FREEBSD_TARGET_DOS)
+            set(_S3_XFORM_EXTRA_ARGS "--bsd-compat" "--passes=macros,gnu,c_lowering,msvc_port")
+        endif()
         auto_win_msvc_transform_sources(
             OUTPUT_DIR "${_S3_XFORM_DIR}"
             OUTPUT_VAR _ACTIVE_S3_SRCS
             SOURCE_ROOT "${_S3_REAL_SRC_DIR}"
             TRANSFORM_HEADERS
-            INCLUDE_DIRS ${_S3_REAL_INCLUDES}
+            NO_GLOBAL_INCLUDE_DIRS
+            EXTRA_ARGS ${_S3_XFORM_EXTRA_ARGS}
+            INCLUDE_DIRS ${_S3_REAL_INCLUDES} ${_S3_REAL_PRIV_INCLUDES}
             SOURCES ${_S3_REAL_RAW_SRCS}
         )
     else()
@@ -252,18 +267,30 @@ EXPORTS
         set_target_properties(${_TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     endif()
 
-    set(_S3_ORDERED_INCS "${_S3_XFORM_DIR}")
+    set(_S3_PUB_ORDERED_INCS "")
     foreach(_s3_inc IN LISTS _S3_REAL_INCLUDES)
         string(FIND "${_s3_inc}/" "${_S3_REAL_SRC_DIR}/" _s3_pos)
         if(_s3_pos EQUAL 0)
             file(RELATIVE_PATH _s3_rel_inc "${_S3_REAL_SRC_DIR}" "${_s3_inc}")
-            list(APPEND _S3_ORDERED_INCS "${_S3_XFORM_DIR}/${_s3_rel_inc}")
+            list(APPEND _S3_PUB_ORDERED_INCS "${_S3_XFORM_DIR}/${_s3_rel_inc}")
         endif()
-        list(APPEND _S3_ORDERED_INCS "${_s3_inc}")
+        list(APPEND _S3_PUB_ORDERED_INCS "${_s3_inc}")
+    endforeach()
+    set(_S3_PRIV_ORDERED_INCS "${_S3_XFORM_DIR}")
+    foreach(_s3_inc IN LISTS _S3_REAL_PRIV_INCLUDES)
+        string(FIND "${_s3_inc}/" "${_S3_REAL_SRC_DIR}/" _s3_pos)
+        if(_s3_pos EQUAL 0)
+            file(RELATIVE_PATH _s3_rel_inc "${_S3_REAL_SRC_DIR}" "${_s3_inc}")
+            list(APPEND _S3_PRIV_ORDERED_INCS "${_S3_XFORM_DIR}/${_s3_rel_inc}")
+        endif()
+        list(APPEND _S3_PRIV_ORDERED_INCS "${_s3_inc}")
     endforeach()
     target_include_directories(${_TARGET} BEFORE PUBLIC
-        ${_S3_ORDERED_INCS}
+        ${_S3_PUB_ORDERED_INCS}
         "${_FBSD_S3_GEN_DIR}/include"
+    )
+    target_include_directories(${_TARGET} BEFORE PRIVATE
+        ${_S3_PRIV_ORDERED_INCS}
     )
     if(EXISTS "${_FBSD_GEN_BASE}/include")
         target_include_directories(${_TARGET} PRIVATE "${_FBSD_GEN_BASE}/include")
@@ -285,6 +312,7 @@ EXPORTS
         WITHOUT_CASPER=1
         ${_GNU_DEF}
         ${ARG_DEFINES}
+        $<$<AND:$<BOOL:${UNIX}>,$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},FreeBSD>>>:AUTO_WIN_MSVC_BSD_PASSWD=1>
         $<$<BOOL:${FREEBSD_TARGET_DOS}>:__DOS__=1>
         $<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS _CRT_RAND_S _CRT_NONSTDC_NO_DEPRECATE _CRT_NONSTDC_NO_WARNINGS>
         $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN NOMINMAX>
@@ -596,12 +624,13 @@ if(EXISTS "${_XZ_DIR}/liblzma/api/lzma.h" AND EXISTS "${_FBSD_CODEGEN_DIR}/liblz
     freebsd_add_section3_library(fbsd_liblzma
         OUTPUT_NAME "fbsd_lzma"
         SOURCES ${_LZMA_SRCS}
-        INCLUDES "${_XZ_DIR}/liblzma/api" "${_FBSD_CODEGEN_DIR}/liblzma"
-                 "${FREEBSD_SRC_DIR}/sys/crypto/sha2"
-                 "${_XZ_DIR}/liblzma/common" "${_XZ_DIR}/liblzma/check"
-                 "${_XZ_DIR}/liblzma/lz" "${_XZ_DIR}/liblzma/rangecoder"
-                 "${_XZ_DIR}/liblzma/lzma" "${_XZ_DIR}/liblzma/delta"
-                 "${_XZ_DIR}/liblzma/simple" "${_XZ_DIR}/common"
+        INCLUDES "${_XZ_DIR}/liblzma/api"
+        PRIVATE_INCLUDES "${_FBSD_CODEGEN_DIR}/liblzma"
+                         "${FREEBSD_SRC_DIR}/sys/crypto/sha2"
+                         "${_XZ_DIR}/liblzma/common" "${_XZ_DIR}/liblzma/check"
+                         "${_XZ_DIR}/liblzma/lz" "${_XZ_DIR}/liblzma/rangecoder"
+                         "${_XZ_DIR}/liblzma/lzma" "${_XZ_DIR}/liblzma/delta"
+                         "${_XZ_DIR}/liblzma/simple" "${_XZ_DIR}/common"
         DEFINES HAVE_CONFIG_H=1 TUKLIB_SYMBOL_PREFIX=lzma_ LZMA_API_STATIC=1
         LIBS fbsd_libmd
         PUBLIC_HEADERS "${_XZ_DIR}/liblzma/api/lzma.h"

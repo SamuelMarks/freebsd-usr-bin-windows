@@ -1238,6 +1238,10 @@ def _parse_single_makefile_dir(
             up_pkgconf = (srctop / "contrib" / "pkgconf").resolve()
             if up_pkgconf.is_dir():
                 inc_dirs.insert(0, str(up_pkgconf))
+        if "fbsd_liblzma" in s3_targets:
+            up_lzma_api = (srctop / "contrib" / "xz" / "src" / "liblzma" / "api").resolve()
+            if up_lzma_api.is_dir():
+                inc_dirs.insert(0, str(up_lzma_api))
         if "fbsd_libldns" in s3_targets:
             inc_dirs.insert(0, str(cg_base / "ldns" / "ldns"))
             inc_dirs.insert(0, str(cg_base / "ldns"))

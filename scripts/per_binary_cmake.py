@@ -28,7 +28,7 @@ from scripts.parse_freebsd_usr_bin import BinarySpec
 
 LF: str = chr(10)
 
-AUTO_WIN_MSVC_CERTIFIED_TAG: str = "7c663269c7d511fc4a0f3e33bd6a20d6fde66a55"
+AUTO_WIN_MSVC_CERTIFIED_TAG: str = "master"
 
 
 def _posix(path: Path | str) -> str:
@@ -307,16 +307,22 @@ def render_per_binary_cmakelists(
     lines.extend(
         [
             "",
-            (
-                "if((MSVC OR FREEBSD_TARGET_DOS) AND COMMAND auto_win_msvc_transform_sources "
-                f"AND _FBSD_{upper_id}_RAW_SOURCES)"
-            ),
+            f"if(COMMAND auto_win_msvc_transform_sources AND _FBSD_{upper_id}_RAW_SOURCES)",
             '    get_filename_component(_FBSD_REAL_SRC_DIR "${FREEBSD_SRC_DIR}" REALPATH)',
+            '    set(_FBSD_XFORM_EXTRA_ARGS "")',
+            "    if(NOT WIN32 AND NOT MSVC AND NOT FREEBSD_TARGET_DOS)",
+            (
+                "        set(_FBSD_XFORM_EXTRA_ARGS "
+                '"--bsd-compat" "--passes=macros,gnu,c_lowering,msvc_port")'
+            ),
+            "    endif()",
             "    auto_win_msvc_transform_sources(",
             f'        OUTPUT_DIR "${{CMAKE_CURRENT_BINARY_DIR}}/transformed_{safe_id}"',
             f"        OUTPUT_VAR _FBSD_{upper_id}_ACTIVE_SOURCES",
             '        SOURCE_ROOT "${_FBSD_REAL_SRC_DIR}"',
             "        TRANSFORM_HEADERS",
+            "        NO_GLOBAL_INCLUDE_DIRS",
+            "        EXTRA_ARGS ${_FBSD_XFORM_EXTRA_ARGS}",
         ]
     )
     if inc_posix_list:
@@ -387,10 +393,17 @@ def render_per_binary_cmakelists(
         ]
     )
     fbsd_prefix = f"{fbsd_posix}/"
+    fbsd_real_prefix = f"{_posix(freebsd_src.resolve())}/"
     for inc_p in inc_posix_list:
-        if inc_p.startswith(fbsd_prefix):
-            rel_inc = inc_p[len(fbsd_prefix) :]
-            lines.append(f'    "${{CMAKE_CURRENT_BINARY_DIR}}/transformed_{safe_id}/{rel_inc}"')
+        for pfx in (fbsd_prefix, fbsd_real_prefix):
+            if inc_p.startswith(pfx):
+                rel_inc = inc_p[len(pfx) :]
+                lines.append(f'    "${{CMAKE_CURRENT_BINARY_DIR}}/transformed_{safe_id}/{rel_inc}"')
+                if rel_inc == "contrib/pkgconf" and "fbsd_libpkgconf" in spec.section3_targets:
+                    lines.append(
+                        f'    "${{CMAKE_BINARY_DIR}}/transformed_s3_fbsd_libpkgconf/{rel_inc}"'
+                    )
+                break
         lines.append(f'    "{inc_p}"')
     if spec.yacc_sources or spec.lex_sources:
         lines.append(f"    ${{_FBSD_{upper_id}_CODEGEN_INC}}")
@@ -430,6 +443,11 @@ def render_per_binary_cmakelists(
             lines.append(f'    "{cleaned}"')
     lines.extend(
         [
+            (
+                "    $<$<AND:$<BOOL:${UNIX}>,"
+                "$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},FreeBSD>>>:"
+                "AUTO_WIN_MSVC_BSD_PASSWD=1>"
+            ),
             "    $<$<BOOL:${FREEBSD_TARGET_DOS}>:__DOS__=1>",
             "    $<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS>",
             "    $<$<BOOL:${MSVC}>:_CRT_RAND_S>",

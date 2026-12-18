@@ -682,11 +682,11 @@ def test_windows_backslash_duplicate_source_filtering(
     chpass_dir.mkdir(parents=True)
     mandoc_dir.mkdir(parents=True)
     (chpass_dir / "Makefile").write_text(
-        f"PROG= chpass{NL}SRCS= chpass.c pw_scan.c{NL}LIBADD= pkgconf{NL}",
+        f"PROG= chpass{NL}SRCS= chpass.c pw_scan.c{NL}LIBADD= pkgconf lzma{NL}",
         encoding="utf-8",
     )
     (mandoc_dir / "Makefile").write_text(
-        f"PROG= mandoc{NL}SRCS= main.c compat_recallocarray.c{NL}LIBADD= pkgconf{NL}",
+        f"PROG= mandoc{NL}SRCS= main.c compat_recallocarray.c{NL}LIBADD= pkgconf lzma{NL}",
         encoding="utf-8",
     )
 
@@ -723,6 +723,8 @@ def test_windows_backslash_duplicate_source_filtering(
 
     up_pkg = srctop / "contrib" / "pkgconf"
     up_pkg.mkdir(parents=True)
+    up_lzma = srctop / "contrib" / "xz" / "src" / "liblzma" / "api"
+    up_lzma.mkdir(parents=True)
     mandoc_specs = parser_mod._parse_single_makefile_dir(
         mandoc_dir,
         "mandoc",
@@ -731,3 +733,4 @@ def test_windows_backslash_duplicate_source_filtering(
     )
     assert mandoc_specs[0].sources == (win_ch, win_pw, win_md)
     assert str(up_pkg.resolve()) in mandoc_specs[0].include_dirs
+    assert str(up_lzma.resolve()) in mandoc_specs[0].include_dirs

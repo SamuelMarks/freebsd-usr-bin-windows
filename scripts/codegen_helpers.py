@@ -707,9 +707,15 @@ def stage_section3_upstream_headers(freebsd_src: Path, codegen_root: Path) -> di
                     r"[ \t]*\(([A-Za-z_][A-Za-z0-9_]*)\)[ \t]*\{((?:\\\n|[^}\n])*)\}",
                     lambda m: (
                         f"static __inline {m.group(2)} _fbsd_clit_{m.group(1)}(void) {{\n"
-                        f"    {m.group(2)} _v = {{ "
-                        + re.sub(r"\\\s*\n", "\n", m.group(3)).strip()
-                        + " };\n    return _v;\n}\n"
+                        f"    {m.group(2)} _v = {{ 0 }};\n"
+                        + "".join(
+                            f"    _v.{fm.group(1)} = {fm.group(2).strip()};\n"
+                            for fm in re.finditer(
+                                r"\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^,]+)",
+                                re.sub(r"\\\s*\n", "\n", m.group(3)),
+                            )
+                        )
+                        + "    return _v;\n}\n"
                         f"#define {m.group(1)} (_fbsd_clit_{m.group(1)}())"
                     ),
                     htxt,
@@ -1193,6 +1199,23 @@ def emit_localedef_bootstrap_headers(freebsd_src: Path, out_dir: Path) -> dict[s
             "typedef int __ct_rune_t;",
             "typedef __ct_rune_t __rune_t;",
             "typedef __ct_rune_t __wint_t;",
+            "#endif",
+            "#ifdef __APPLE__",
+            "int isalnum(int);",
+            "int isalpha(int);",
+            "int isascii(int);",
+            "int isblank(int);",
+            "int iscntrl(int);",
+            "int isdigit(int);",
+            "int isgraph(int);",
+            "int islower(int);",
+            "int isprint(int);",
+            "int ispunct(int);",
+            "int isspace(int);",
+            "int isupper(int);",
+            "int isxdigit(int);",
+            "int tolower(int);",
+            "int toupper(int);",
             "#endif",
             "#ifdef __isctype",
             "#undef __isctype",
