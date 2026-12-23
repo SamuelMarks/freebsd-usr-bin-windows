@@ -12,18 +12,20 @@ from scripts.errors import ErrorCode, FreeBsdPortError
 from scripts.multicall_prefixer import (
     BS,
     LF,
-    discover_external_symbols,
     generate_multicall_dispatcher_c,
-    rewrite_c_source_for_multicall,
     sanitize_applet_id,
     stage_multicall_applet,
 )
 
 
-def test_sanitize_discover_and_rewrite_edge_cases(tmp_path: Path) -> None:
-    """Verify identifier sanitization, comment/literal stripping, and member exclusion.
+def test_sanitize_and_stage_error_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify identifier sanitization and error branches of ``stage_multicall_applet``.
 
     Args:
+        monkeypatch: Pytest monkeypatch fixture.
         tmp_path: Pytest temporary directory fixture.
     """
     assert sanitize_applet_id("ssh-copy-id") == "ssh_copy_id"
@@ -32,72 +34,24 @@ def test_sanitize_discover_and_rewrite_edge_cases(tmp_path: Path) -> None:
         sanitize_applet_id("---")
     assert exc_id.value.code is ErrorCode.CODEGEN_FAILURE
 
-    # Non-existent file in discover_external_symbols is safely skipped
-    missing_c = tmp_path / "missing.c"
-    multiline_c = tmp_path / "multiline.c"
-    multiline_c.write_text(
-        LF.join(
-            [
-                "/* block comment",
-                "   spanning lines */",
-                "// line comment",
-                "#include <stdio.h>",
-                "static int hidden_fn(void) {",
-                "    return 0;",
-                "}",
-                "int",
-                "shared_helper(const char *msg) {",
-                f'    const char *lit = "shared_helper {BS}"quoted{BS}"";',
-                "    char ch = 'x';",
-                "    (void)lit; (void)ch;",
-                "    return msg != NULL;",
-                "}",
-                "unsigned long custom_counter = 5;",
-                "int main(void) {",
-                '    return shared_helper("ok");',
-                "}",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    unclosed_c1 = tmp_path / "unclosed1.c"
-    unclosed_c1.write_text("int fbsd_skip_me(void) { return 0; } /* unclosed", encoding="utf-8")
-    unclosed_c2 = tmp_path / "unclosed2.c"
-    unclosed_c2.write_text(
-        f'int fbsd_skip_var = 0;{LF}const char *u = "unclosed',
-        encoding="utf-8",
-    )
-    syms = discover_external_symbols([missing_c, multiline_c, unclosed_c1, unclosed_c2])
-    assert "shared_helper" in syms
-    assert "custom_counter" in syms
-    assert "hidden_fn" not in syms
+    with pytest.raises(FreeBsdPortError) as exc_empty:
+        stage_multicall_applet("demo", [tmp_path / "missing.c"], tmp_path / "out")
+    assert exc_empty.value.code is ErrorCode.SOURCE_TREE_NOT_FOUND
 
-    # Test unclosed comment / unclosed string / member access (.usage, ->usage) / trailing #include
-    tricky_c = LF.join(
-        [
-            '#include "myhdr.h"',
-            "struct cfg { int usage; };",
-            "int use_cfg(struct cfg *p) {",
-            "    struct cfg local;",
-            "    local.usage = 1;",
-            "    return p->usage + vflag;",
-            "}",
-            "#include <stdlib.h>",
-            "// trailing comment without newline",
-        ]
-    )
-    rewritten = rewrite_c_source_for_multicall(
-        tricky_c, "demo", ["usage", "vflag"], rewrite_main=False
-    )
-    assert "local.usage = 1;" in rewritten
-    assert "p->usage + fbsd_demo_vflag;" in rewritten
-    assert '#include "myhdr.h"' in rewritten
+    valid_c = tmp_path / "demo.c"
+    valid_c.write_text(f"int main(void) {{ return 0; }}{LF}", encoding="utf-8")
 
-    unclosed_comment = "int vflag = 1; /* unclosed"
-    assert "fbsd_demo_vflag" in rewrite_c_source_for_multicall(unclosed_comment, "demo", ["vflag"])
-    unclosed_str = 'int vflag = 1; const char *s = "unclosed'
-    assert "fbsd_demo_vflag" in rewrite_c_source_for_multicall(unclosed_str, "demo", ["vflag"])
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(FreeBsdPortError) as exc_no_cmake:
+        stage_multicall_applet("demo", [valid_c], tmp_path / "out")
+    assert exc_no_cmake.value.code is ErrorCode.CODEGEN_FAILURE
+
+    bad_c = tmp_path / "broken.c"
+    bad_c.write_text(f"int main(void) {{{LF}", encoding="utf-8")
+    false_bin = shutil.which("false") or "/usr/bin/false"
+    with pytest.raises(FreeBsdPortError) as exc_fail:
+        stage_multicall_applet("demo", [bad_c], tmp_path / "out", cmake_bin=false_bin)
+    assert exc_fail.value.code is ErrorCode.CODEGEN_FAILURE
 
 
 def test_multicall_compile_two_colliding_multifile_applets(tmp_path: Path) -> None:
@@ -111,13 +65,13 @@ def test_multicall_compile_two_colliding_multifile_applets(tmp_path: Path) -> No
     alpha_dir.mkdir()
     beta_dir.mkdir()
 
-    # Both alpha and beta define non-static `int vflag`, `void usage(void)`, `int compute(int)`!
     for idx_val, d_path, mult in ((1, alpha_dir, 10), (2, beta_dir, 100)):
         (d_path / "common.h").write_text(
             LF.join(
                 [
                     "#ifndef COMMON_H_",
                     "#define COMMON_H_",
+                    "struct cfg { int usage; };",
                     "extern int vflag;",
                     "void usage(void);",
                     "int compute(int x);",
@@ -137,7 +91,9 @@ def test_multicall_compile_two_colliding_multifile_applets(tmp_path: Path) -> No
                     f'    printf("usage-{idx_val}{BS}n");',
                     "}",
                     "int compute(int x) {",
-                    f"    return x * {mult} + vflag;",
+                    "    struct cfg c;",
+                    "    c.usage = 0;",
+                    f"    return x * {mult} + vflag + c.usage;",
                     "}",
                     "",
                 ]
@@ -238,7 +194,6 @@ def test_multicall_compile_two_colliding_multifile_applets(tmp_path: Path) -> No
     )
     assert "beta_alias" in res_list.stdout
 
-    # Invoking via symlink named "alpha.exe" tests argv[0] basename + .exe stripping!
     exe_link = tmp_path / "alpha.exe"
     exe_link.symlink_to(multicall_bin)
     res_link = subprocess.run([str(exe_link)], capture_output=True, text=True, check=False)

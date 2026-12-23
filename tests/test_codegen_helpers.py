@@ -13,6 +13,7 @@ from scripts.codegen_helpers import (
     DQUOTE,
     LF,
     _find_m4_binary,
+    _run_codegen_headers_cmake,
     emit_all_codegen_helpers,
     emit_awk_proctab_c,
     generate_awk_proctab_c,
@@ -119,6 +120,24 @@ def test_ncurses_elftc_iconv_config_and_def_generators(tmp_path: Path) -> None:
     assert "native-elf-format.h" in elftc_min
     assert "libelftc_version.c" in elftc_min
     assert stage_iconv_citrus_headers(empty_fbsd, tmp_path / "iconv_empty") == {}
+
+    pop_iconv_src = tmp_path / "pop_iconv_fbsd"
+    (pop_iconv_src / "lib" / "libc" / "iconv").mkdir(parents=True)
+    (pop_iconv_src / "lib" / "libc" / "iconv" / "citrus_types.h").write_text(
+        f"#define CITRUS_TYPES_H 1{LF}",
+        encoding="utf-8",
+    )
+    staged_iconv = stage_iconv_citrus_headers(pop_iconv_src, tmp_path / "iconv_pop")
+    assert "citrus_types.h" in staged_iconv
+
+    with pytest.raises(FreeBsdPortError) as exc_bad_act:
+        _run_codegen_headers_cmake("nonexistent_action", {})
+    assert exc_bad_act.value.code is ErrorCode.CODEGEN_FAILURE
+
+    false_bin = shutil.which("false") or "/usr/bin/false"
+    with pytest.raises(FreeBsdPortError) as exc_false_cmake:
+        _run_codegen_headers_cmake("all", {}, cmake_bin=false_bin)
+    assert exc_false_cmake.value.code is ErrorCode.CODEGEN_FAILURE
 
     # 3. contrib config.h for all supported libs + error on unknown
     for lib_name in CONTRIB_CONFIG_LIBS:
@@ -261,6 +280,7 @@ def test_emit_all_codegen_helpers_full_and_minimal(tmp_path: Path) -> None:
     lzma_common.mkdir(parents=True)
     (lzma_common / "common.h").write_text(
         (
+            f"typedef struct {{ void *coder; }} lzma_next_coder;{LF}"
             f"#define LZMA_NEXT_CODER_INIT \\{LF}"
             f"\t(lzma_next_coder){{ \\{LF}\t\t.coder = NULL \\{LF}\t}}{LF}"
         ),
@@ -298,7 +318,7 @@ def test_emit_all_codegen_helpers_full_and_minimal(tmp_path: Path) -> None:
     )
     assert "codegen/libnetbsd/efun.h" in full_emitted
     assert "codegen/libopenbsd/ohash.h" in full_emitted
-    assert "_fbsd_clit_LZMA_NEXT_CODER_INIT" in full_emitted["codegen/liblzma/common.h"].read_text(
+    assert "__cdd_cl_fn_LZMA_NEXT_CODER_INIT" in full_emitted["codegen/liblzma/common.h"].read_text(
         encoding="utf-8"
     )
     assert "codegen/vi/options_def.h" in full_emitted
@@ -367,6 +387,10 @@ def test_find_m4_binary_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     present_m4.write_text("", encoding="utf-8")
     assert _find_m4_binary(candidates=(missing_m4, present_m4)) == str(present_m4)
     assert _find_m4_binary(candidates=(missing_m4,)) is None
+
+    with pytest.raises(FreeBsdPortError) as exc_no_cmake:
+        _run_codegen_headers_cmake("all", {})
+    assert exc_no_cmake.value.code is ErrorCode.CODEGEN_FAILURE
 
 
 def test_generate_and_emit_awk_proctab_c(tmp_path: Path) -> None:

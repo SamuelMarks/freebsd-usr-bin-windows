@@ -18,10 +18,15 @@ import json
 import os
 import re
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from scripts.codegen_helpers import KERNEL_STAT_PROGS, emit_all_codegen_helpers
+from scripts.codegen_helpers import (
+    KERNEL_STAT_PROGS,
+    _run_codegen_headers_cmake,
+    emit_all_codegen_helpers,
+)
 from scripts.errors import (
     ErrorCode,
     FreeBsdPortError,
@@ -215,6 +220,10 @@ DEFAULT_MK_ENV: dict[str, str] = {
     "MK_TESTS": "no",
     "MK_MAN_UTILS": "yes",
     "LIBARCHIVE_VERSION_ONLY_STRING": "3.7.7",
+    "BSDCAT_VERSION_STRING": "3.7.7",
+    "BSDCPIO_VERSION_STRING": "3.7.7",
+    "BSDTAR_VERSION_STRING": "3.7.7",
+    "BSDUNZIP_VERSION_STRING": "3.7.7",
     "VERSION": "6.7.6",
     "YYPATCH": "20230201",
 }
@@ -224,7 +233,6 @@ VAR_REF_RE = re.compile(
 )
 ASSIGN_RE = re.compile(f"^([A-Za-z0-9_.]+)[ {TAB}]*([?:+!]?=)[ {TAB}]*(.*)$")
 INCLUDE_QUOTED_RE = re.compile(f"^[.][ {TAB}]*-?s?include[ {TAB}]+{DQUOTE}([^{DQUOTE}]+){DQUOTE}")
-LINE_CONT_RE = re.compile(BS + BS + NL + f"[ {TAB}]*")
 DEFINED_CALL_RE = re.compile(
     f"(!?)[ {TAB}]*defined[ {TAB}]*[(][ {TAB}]*([A-Za-z0-9_.]+)[ {TAB}]*[)]"
 )
@@ -343,7 +351,11 @@ def expand_makefile_vars(text: str, env: Mapping[str, str]) -> str:
     current = text
     while True:
         changed = False
-        for match in list(VAR_REF_RE.finditer(current)):
+        pieces: list[str] = []
+        cursor = 0
+        for match in VAR_REF_RE.finditer(current):
+            start, end = match.span()
+            pieces.append(current[cursor:start])
             var_name = match.group(1) or match.group(3)
             modifier = match.group(2) if match.group(1) is not None else match.group(4)
             if var_name in env:
@@ -358,11 +370,16 @@ def expand_makefile_vars(text: str, env: Mapping[str, str]) -> str:
                     val = val.lower()
                 elif modifier == "tu":
                     val = val.upper()
-                current = current.replace(match.group(0), val)
+                pieces.append(val)
                 changed = True
             elif modifier is not None and modifier.startswith("U"):
-                current = current.replace(match.group(0), modifier[1:])
+                pieces.append(modifier[1:])
                 changed = True
+            else:
+                pieces.append(match.group(0))
+            cursor = end
+        pieces.append(current[cursor:])
+        current = "".join(pieces)
         if not changed:
             return current
 
@@ -470,7 +487,7 @@ def parse_cflags_tokens(
             raw_inc = tok[2:]
             idx += 1
         elif tok.startswith("-D") and len(tok) > 2:
-            macro = tok[2:].replace(BS + "'", "'").replace(BS + DQUOTE, DQUOTE)
+            macro = DQUOTE.join("'".join(tok[2:].split(BS + "'")).split(BS + DQUOTE))
             if not macro.startswith("$") and macro not in defines:
                 defines.append(macro)
             idx += 1
@@ -550,12 +567,25 @@ def parse_makefile_recursive(
     env[".PARSEDIR"] = str(mk_abs.parent)
 
     raw_text = mk_abs.read_text(encoding="utf-8", errors="ignore")
-    joined_text = LINE_CONT_RE.sub(" ", raw_text)
+    logical_lines: list[str] = []
+    pending = ""
+    for phys_line in raw_text.splitlines():
+        if pending:
+            combined_line = f"{pending} {phys_line.lstrip(' ' + TAB)}"
+        else:
+            combined_line = phys_line
+        if combined_line.endswith(BS):
+            pending = combined_line[:-1]
+        else:
+            logical_lines.append(combined_line)
+            pending = ""
+    if pending:
+        logical_lines.append(pending)
 
     # Stack of (parent_active, branch_taken, current_active)
     cond_stack: list[tuple[bool, bool, bool]] = []
 
-    for raw_line in joined_text.splitlines():
+    for raw_line in logical_lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -697,8 +727,33 @@ def generate_fake_gperf_c(gperf_path: Path) -> str:
     return NL.join(out_lines) + NL
 
 
+def generate_netstat_nl_symbols_c(nlist_symbols_path: Path) -> str:
+    """Generate ``nl_symbols.c`` from ``usr.bin/netstat/nlist_symbols``.
+
+    Args:
+        nlist_symbols_path: Path to ``usr.bin/netstat/nlist_symbols``.
+
+    Returns:
+        Generated C source text for ``nl_symbols.c``.
+    """
+    c_lines = [
+        "#include <sys/param.h>",
+        "#include <nlist.h>",
+        "struct nlist nl[] = {",
+    ]
+    for raw_line in nlist_symbols_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) >= 2:
+            c_lines.append(f'{TAB}{{ .n_name = "{fields[1]}" }},')
+    c_lines.extend([f"{TAB}{{ .n_name = NULL }},", "};", ""])
+    return NL.join(c_lines)
+
+
 def generate_netstat_nlist(nlist_symbols_path: Path) -> tuple[str, str]:
-    """Generate ``nl_symbols.c`` and ``nl_defs.h`` from ``usr.bin/netstat/nlist_symbols``.
+    """Generate ``nl_symbols.c`` and CMake-rendered ``nl_defs.h`` from ``nlist_symbols``.
 
     Args:
         nlist_symbols_path: Path to ``usr.bin/netstat/nlist_symbols``.
@@ -706,29 +761,17 @@ def generate_netstat_nlist(nlist_symbols_path: Path) -> tuple[str, str]:
     Returns:
         Tuple of ``(nl_symbols_c_text, nl_defs_h_text)``.
     """
-    c_lines = [
-        "#include <sys/param.h>",
-        "#include <nlist.h>",
-        "struct nlist nl[] = {",
-    ]
-    h_lines = [
-        "#include <nlist.h>",
-        "extern struct nlist nl[];",
-    ]
-    idx = 0
-    for raw_line in nlist_symbols_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split()
-        if len(fields) >= 2:
-            sym = fields[1]
-            c_lines.append(f'{TAB}{{ .n_name = "{sym}" }},')
-            h_lines.append(f"#define{TAB}N_{sym.upper()}{TAB}{idx}")
-            idx += 1
-    c_lines.extend([f"{TAB}{{ .n_name = NULL }},", "};", ""])
-    h_lines.append("")
-    return NL.join(c_lines), NL.join(h_lines)
+    c_txt = generate_netstat_nl_symbols_c(nlist_symbols_path)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_hdr = Path(tmp_dir) / "nl_defs.out"
+        _run_codegen_headers_cmake(
+            "netstat_nl_defs",
+            {
+                "FREEBSD_NLIST_SYMBOLS_PATH": nlist_symbols_path.resolve().as_posix(),
+                "FREEBSD_OUTPUT": out_hdr.as_posix(),
+            },
+        )
+        return c_txt, out_hdr.read_text(encoding="utf-8")
 
 
 def generate_bc_strgen_c(
@@ -771,8 +814,8 @@ def generate_bc_strgen_c(
         out_lines.append(f'const char *{label} = "{input_path.name}";')
     out_lines.append(f"const char {name}[] =")
     for line in body_lines:
-        processed = line.replace(TAB, "") if remove_tabs else line
-        escaped = processed.replace(BS, BS + BS).replace(DQUOTE, BS + DQUOTE)
+        processed = "".join(ch for ch in line if ch != TAB) if remove_tabs else line
+        escaped = "".join(f"{BS}{ch}" if ch in (BS, DQUOTE) else ch for ch in processed)
         out_lines.append(f'"{escaped}{BS}n"')
     if not body_lines:
         out_lines.append('""')
@@ -843,13 +886,9 @@ def stage_build_time_generated_files(
     if nlist_sym_path.is_file():
         netstat_out = generated_dir / "netstat"
         netstat_out.mkdir(parents=True, exist_ok=True)
-        nl_c, nl_h = generate_netstat_nlist(nlist_sym_path)
         c_path = netstat_out / "nl_symbols.c"
-        h_path = netstat_out / "nl_defs.h"
-        write_text_if_changed(c_path, nl_c)
-        write_text_if_changed(h_path, nl_h)
+        write_text_if_changed(c_path, generate_netstat_nl_symbols_c(nlist_sym_path))
         emitted["netstat/nl_symbols.c"] = c_path
-        emitted["netstat/nl_defs.h"] = h_path
 
     bc_gen_dir = freebsd_src / "contrib" / "bc" / "gen"
     if bc_gen_dir.is_dir():
@@ -875,57 +914,12 @@ def stage_build_time_generated_files(
     if lex_src.is_dir():
         lex_out = generated_dir / "lex"
         lex_out.mkdir(parents=True, exist_ok=True)
-        for base in ("parse.c", "parse.h", "scan.c", "skel.c"):
+        for base in ("parse.c", "scan.c", "skel.c"):
             init_file = lex_src / f"init{base}"
             if init_file.is_file():
                 dst = lex_out / base
                 write_bytes_if_changed(dst, init_file.read_bytes())
                 emitted[f"lex/{base}"] = dst
-
-    less_defs = freebsd_src / "usr.bin" / "less" / "defines.h"
-    if less_defs.is_file():
-        less_out = generated_dir / "less"
-        less_out.mkdir(parents=True, exist_ok=True)
-        dst = less_out / "defines.h"
-        win_less_tail = "\n".join(
-            [
-                "",
-                "#ifdef _WIN32",
-                "#undef HAVE_OSPEED",
-                "#define HAVE_OSPEED 0",
-                "#undef HAVE_FDATASYNC",
-                "#define HAVE_FDATASYNC 0",
-                "#endif",
-                "",
-            ]
-        )
-        write_text_if_changed(
-            dst,
-            "#include <termios.h>\n"
-            + less_defs.read_text(encoding="utf-8", errors="ignore")
-            + win_less_tail,
-        )
-        emitted["less/defines.h"] = dst
-
-    tnftp_cfg = freebsd_src / "usr.bin" / "ftp" / "tnftp_config.h"
-    if tnftp_cfg.is_file():
-        ftp_out = generated_dir / "ftp"
-        ftp_out.mkdir(parents=True, exist_ok=True)
-        ftp_dst = ftp_out / "tnftp_config.h"
-        ftp_tail = "\n".join(
-            [
-                "",
-                "#if !defined(__FreeBSD__) && !defined(__APPLE__)",
-                "#undef HAVE_STRUCT_SOCKADDR_IN_SIN_LEN",
-                "#endif",
-                "",
-            ]
-        )
-        write_text_if_changed(
-            ftp_dst,
-            tnftp_cfg.read_text(encoding="utf-8", errors="ignore") + ftp_tail,
-        )
-        emitted["ftp/tnftp_config.h"] = ftp_dst
 
     emitted.update(emit_all_codegen_helpers(freebsd_src, generated_dir))
     emitted.update(emit_all_script_applets(generated_dir))
@@ -1048,7 +1042,8 @@ def _source_basename(path_str: str) -> str:
     Returns:
         Terminal filename component without leading directory segments.
     """
-    return path_str.replace(BS, "/").rsplit("/", 1)[-1]
+    sep = max(path_str.rfind("/"), path_str.rfind(BS))
+    return path_str[sep + 1 :]
 
 
 def _parse_single_makefile_dir(
@@ -1224,11 +1219,7 @@ def _parse_single_makefile_dir(
         ]
         if prog_name in ("bsdcat", "bsdcpio", "bsdtar", "bsdunzip"):
             inc_dirs.insert(0, str(cg_base / "libarchive"))
-            extra_defs = [
-                re.sub(r"\$\{BSD[A-Z]+_VERSION_STRING\}", "3.7.7", d)
-                for d in extra_defs
-                if not d.startswith("PLATFORM_CONFIG_H")
-            ]
+            extra_defs = [d for d in extra_defs if not d.startswith("PLATFORM_CONFIG_H")]
             extra_defs.append('PLATFORM_CONFIG_H="config.h"')
         if "fbsd_libfetch" in s3_targets:
             inc_dirs.insert(0, str(cg_base / "libfetch"))
@@ -1650,7 +1641,10 @@ def write_manifest_files(
         cmake_lines.append(f'    "{spec.name}"')
     cmake_lines.append(")")
     for spec in specs:
-        safe_id = re.sub(r"[^A-Za-z0-9_]", "_", spec.name.upper())
+        safe_id = "".join(
+            ch if (ch.isascii() and (ch.isalnum() or ch == "_")) else "_"
+            for ch in spec.name.upper()
+        )
         cmake_lines.append(f'set(FREEBSD_USR_BIN_{safe_id}_PROG "{spec.prog}")')
         cmake_lines.append(f"set(FREEBSD_USR_BIN_{safe_id}_TIER {spec.tier})")
         srcs_joined = ";".join(Path(s).as_posix() for s in spec.sources)

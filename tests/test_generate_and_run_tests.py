@@ -63,15 +63,15 @@ def test_cmake_generate_headers_synthetic_and_functions(tmp_path: Path) -> None:
     usr_bin.mkdir(parents=True)
     (usr_bin / "Makefile").write_text(f"# top-level Makefile{NL}", encoding="utf-8")
 
-    # 1. Direct native applet with main(void) and adjacent static identifiers
+    # 1. Direct native applet with main(void) and adjacent external identifiers
     base_dir = usr_bin / "basename"
     base_dir.mkdir()
     (base_dir / "Makefile").write_text(f"PROG= basename{NL}", encoding="utf-8")
     (base_dir / "basename.c").write_text(
         NL.join(
             [
-                "static void usage(void) {}",
-                "static int cflag;",
+                "void usage(void) {}",
+                "int cflag;",
                 "int main(void) { cflag = cflag|cflag; usage(); return cflag; }",
                 "",
             ]
@@ -184,10 +184,10 @@ def test_cmake_generate_headers_synthetic_and_functions(tmp_path: Path) -> None:
     base_wrapped = (out_dir / "applets" / "fbsd_basename.c").read_text(encoding="utf-8")
     assert "fbsd_basename_usage" in base_wrapped
     assert "fbsd_basename_cflag|fbsd_basename_cflag" in base_wrapped
-    assert "int fbsd_basename_main(int argc, char *argv[])" in base_wrapped
+    assert "int fbsd_basename_main(int __cdd_argc, char *__cdd_argv[])" in base_wrapped
 
     log_wrapped = (out_dir / "applets" / "fbsd_logname.c").read_text(encoding="utf-8")
-    assert "fbsd_logname_main(int argc __unused, const char **argv __unused)" in log_wrapped
+    assert "int fbsd_logname_main(int argc __unused, char *__cdd_argv[])" in log_wrapped
 
     pg_stub = (out_dir / "applets" / "fbsd_pagesize.c").read_text(encoding="utf-8")
     assert "4096UL" in pg_stub and "_SC_PAGESIZE" in pg_stub

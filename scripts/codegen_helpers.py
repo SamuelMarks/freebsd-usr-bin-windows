@@ -1,16 +1,14 @@
-"""Deterministic pure-Python build-time header, table, config, and ``.def`` generators.
+"""Deterministic build-time C source, ``m4``, ``proctab.c``, and ``.def`` generators.
 
-Generates out-of-tree C/header artifacts inside ``${CMAKE_BINARY_DIR}/freebsd_generated``
-without creating or modifying any ``.c`` or ``.h`` file in ``../freebsd-src`` or the
-repository working tree:
+Delegates all C header (``.h``) generation and out-of-tree header transforms to
+``cmake/FreeBsdCodegenHeaders.cmake`` while emitting ``.c`` and ``.def``
+artifacts inside ``${CMAKE_BINARY_DIR}/freebsd_generated`` without creating or
+modifying any ``.c`` or ``.h`` file in ``../freebsd-src`` or the repository
+working tree:
 
-  - ``libfetch``: ``ftperr.h`` and ``httperr.h`` from ``ftp.errors`` / ``http.errors``
-  - ``ncurses``: ``termsort.h``, ``ncurses_cfg.h``, ``curses.h``, ``term.h``, ``unctrl.h``
-  - ``vi`` (``contrib/nvi``): ``options_def.h``, ``config.h``, ``pathnames.h``
-  - ``elftoolchain``: ``native-elf-format.h``, ``libelftc_version.c``, staged ``sys/elf*.h``
-  - ``iconv`` (``mkesdb`` / ``mkcsmapper``): staged Citrus headers
-  - ``contrib`` library ``config.h`` files (``libarchive``, ``libmagic``, ``liblzma``,
-    ``zstd``, ``bsddialog``, ``ldns``, ``pkgconf``, ``less``)
+  - ``elftoolchain``: ``libelftc_version.c`` and ``m4``-generated ``gensrcs/*.c``
+  - ``libmd``: ``*hl.c`` preprocessor drivers including ``mdXhl.c``
+  - ``chpass``, ``vacation``, ``ncurses_progs``, ``kernel_stat``, and ``awk`` ``proctab.c``
   - MSVC module-definition (``.def``) files for Section 3 ``SHARED`` DLL ``DATA`` exports
 """
 
@@ -20,13 +18,13 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from scripts.errors import (
     ErrorCode,
     FreeBsdPortError,
-    write_bytes_if_changed,
     write_text_if_changed,
 )
 from scripts.section3_shims import (
@@ -43,7 +41,9 @@ TAB: str = chr(9)
 BS: str = chr(92)
 DQUOTE: str = chr(34)
 
-VI_OPT_COMMENT_RE = re.compile(r"^/\*\s+(O_[0-9A-Z_]+)")
+CODEGEN_HEADERS_CMAKE: Path = (
+    Path(__file__).resolve().parent.parent / "cmake" / "FreeBsdCodegenHeaders.cmake"
+)
 
 CONTRIB_CONFIG_LIBS: tuple[str, ...] = (
     "libarchive",
@@ -57,23 +57,58 @@ CONTRIB_CONFIG_LIBS: tuple[str, ...] = (
 )
 
 
+def _run_codegen_headers_cmake(
+    action: str,
+    defs: Mapping[str, str],
+    *,
+    cmake_bin: str | None = None,
+) -> None:
+    """Invoke ``cmake/FreeBsdCodegenHeaders.cmake`` for ``action`` with ``-D`` variables.
+
+    Args:
+        action: ``FREEBSD_CODEGEN_ACTION`` name executed by CMake.
+        defs: Mapping of CMake variable names to values passed via ``-D``.
+        cmake_bin: Optional explicit ``cmake`` executable path.
+
+    Raises:
+        FreeBsdPortError: If ``cmake`` is missing or returns a non-zero exit status.
+    """
+    resolved_cmake = cmake_bin if cmake_bin is not None else shutil.which("cmake")
+    if resolved_cmake is None:
+        raise FreeBsdPortError(
+            ErrorCode.CODEGEN_FAILURE,
+            "cmake executable not found on PATH for header codegen",
+        )
+    cmd = [resolved_cmake, f"-DFREEBSD_CODEGEN_ACTION={action}"]
+    for key, val in defs.items():
+        cmd.append(f"-D{key}={val}")
+    cmd.extend(["-P", str(CODEGEN_HEADERS_CMAKE)])
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise FreeBsdPortError(
+            ErrorCode.CODEGEN_FAILURE,
+            f"FreeBsdCodegenHeaders.cmake ({action}) failed: {res.stderr.strip()}",
+            path=CODEGEN_HEADERS_CMAKE,
+        )
+
+
 def generate_libfetch_errlist_h(
     errors_path: Path,
     array_name: str,
     protocol_label: str,
 ) -> str:
-    """Generate ``ftperr.h`` or ``httperr.h`` from a ``libfetch`` ``*.errors`` table.
+    """Invoke ``cmake/FreeBsdCodegenHeaders.cmake`` to render ``ftperr.h`` or ``httperr.h``.
 
     Args:
         errors_path: Path to ``ftp.errors`` or ``http.errors`` in ``lib/libfetch``.
-        array_name: C identifier for the ``struct fetcherr`` array (e.g. ``ftp_errlist``).
+        array_name: C identifier for the ``struct fetcherr`` array.
         protocol_label: Protocol name used in the sentinel entry (``"FTP"`` or ``"HTTP"``).
 
     Returns:
-        Generated C header text defining ``static struct fetcherr <array_name>[]``.
+        CMake-generated C header text.
 
     Raises:
-        FreeBsdPortError: If ``errors_path`` does not exist.
+        FreeBsdPortError: If ``errors_path`` does not exist or CMake fails.
     """
     if not errors_path.is_file():
         raise FreeBsdPortError(
@@ -81,37 +116,31 @@ def generate_libfetch_errlist_h(
             "libfetch errors table not found",
             path=errors_path,
         )
-
-    raw_entries: list[str] = []
-    for raw_line in errors_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        raw_entries.append(stripped)
-
-    out_lines = [f"static struct fetcherr {array_name}[] = {{"]
-    for entry in sorted(raw_entries):
-        parts = entry.split(None, 2)
-        if len(parts) == 3:
-            num, cat, msg = parts[0], parts[1], parts[2]
-            escaped_msg = msg.replace(BS, BS + BS).replace(DQUOTE, BS + DQUOTE)
-            out_lines.append(f'    {{ {num}, FETCH_{cat}, "{escaped_msg}" }},')
-    out_lines.append(f'    {{ -1, FETCH_UNKNOWN, "Unknown {protocol_label} error" }}')
-    out_lines.append("};")
-    return LF.join(out_lines) + LF
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_path = Path(tmp_dir) / "errlist.out"
+        _run_codegen_headers_cmake(
+            "libfetch_errlist",
+            {
+                "FREEBSD_ERRORS_PATH": errors_path.resolve().as_posix(),
+                "FREEBSD_OUTPUT": out_path.as_posix(),
+                "FREEBSD_ARRAY_NAME": array_name,
+                "FREEBSD_PROTOCOL_LABEL": protocol_label,
+            },
+        )
+        return out_path.read_text(encoding="utf-8")
 
 
 def generate_vi_options_def_h(options_c_path: Path) -> str:
-    """Generate ``options_def.h`` from ``contrib/nvi/common/options.c`` (``options.awk``).
+    """Invoke ``cmake/FreeBsdCodegenHeaders.cmake`` to render ``vi/options_def.h``.
 
     Args:
         options_c_path: Path to ``contrib/nvi/common/options.c``.
 
     Returns:
-        Generated C header defining ``O_*`` option indices and ``O_OPTIONCOUNT``.
+        CMake-generated ``options_def.h`` text.
 
     Raises:
-        FreeBsdPortError: If ``options_c_path`` does not exist.
+        FreeBsdPortError: If ``options_c_path`` does not exist or CMake fails.
     """
     if not options_c_path.is_file():
         raise FreeBsdPortError(
@@ -119,102 +148,41 @@ def generate_vi_options_def_h(options_c_path: Path) -> str:
             "nvi options.c not found",
             path=options_c_path,
         )
-
-    out_lines: list[str] = []
-    count = 0
-    for raw_line in options_c_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        match = VI_OPT_COMMENT_RE.match(raw_line)
-        if match is not None:
-            out_lines.append(f"#define {match.group(1)} {count}")
-            count += 1
-    out_lines.append(f"#define O_OPTIONCOUNT {count}")
-    return LF.join(out_lines) + LF
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_path = Path(tmp_dir) / "options_def.out"
+        _run_codegen_headers_cmake(
+            "vi_options_def",
+            {
+                "FREEBSD_OPTIONS_C_PATH": options_c_path.resolve().as_posix(),
+                "FREEBSD_OUTPUT": out_path.as_posix(),
+            },
+        )
+        return out_path.read_text(encoding="utf-8")
 
 
 def generate_ncurses_headers(caps_path: Path | None, out_dir: Path) -> dict[str, Path]:
-    """Generate out-of-tree ``ncurses`` headers (``termsort.h``, ``ncurses_cfg.h``, etc.).
+    """Invoke ``cmake/FreeBsdCodegenHeaders.cmake`` + emit ``fbsd_curses.c`` in ``out_dir``.
 
     Args:
         caps_path: Optional path to ``contrib/ncurses/include/Caps``.
         out_dir: Destination ``codegen/ncurses`` directory.
 
     Returns:
-        Mapping from generated header filename to its resolved ``Path``.
+        Mapping from generated relative filename to its resolved ``Path``.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    emitted: dict[str, Path] = {}
-
-    bool_count = 0
-    num_count = 0
-    str_count = 0
-    if caps_path is not None and caps_path.is_file():
-        for raw_line in caps_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith(("#", "capalias", "infoalias", "used_by")):
-                continue
-            cols = stripped.split()
-            if len(cols) >= 3:
-                cap_type = cols[2]
-                if cap_type == "bool":
-                    bool_count += 1
-                elif cap_type == "num":
-                    num_count += 1
-                elif cap_type == "str":
-                    str_count += 1
-
-    bool_indices = ", ".join(str(i) for i in range(max(1, bool_count)))
-    num_indices = ", ".join(str(i) for i in range(max(1, num_count)))
-    str_indices = ", ".join(str(i) for i in range(max(1, str_count)))
-
-    termsort_h = LF.join(
-        [
-            "/* Automatically generated termsort.h */",
-            "#ifndef FBSD_NCURSES_TERMSORT_H_",
-            "#define FBSD_NCURSES_TERMSORT_H_",
-            f"static const int bool_terminfo_sort[] = {{ {bool_indices} }};",
-            f"static const int num_terminfo_sort[] = {{ {num_indices} }};",
-            f"static const int str_terminfo_sort[] = {{ {str_indices} }};",
-            f"static const int bool_variable_sort[] = {{ {bool_indices} }};",
-            f"static const int num_variable_sort[] = {{ {num_indices} }};",
-            f"static const int str_variable_sort[] = {{ {str_indices} }};",
-            f"static const int bool_termcap_sort[] = {{ {bool_indices} }};",
-            f"static const int num_termcap_sort[] = {{ {num_indices} }};",
-            f"static const int str_termcap_sort[] = {{ {str_indices} }};",
-            "#endif",
-            "",
-        ]
+    caps_arg = caps_path.resolve().as_posix() if (caps_path and caps_path.is_file()) else ""
+    _run_codegen_headers_cmake(
+        "ncurses",
+        {
+            "FREEBSD_OUT_DIR": out_dir.resolve().as_posix(),
+            "FREEBSD_CAPS_PATH": caps_arg,
+        },
     )
-    termsort_path = (out_dir / "termsort.h").resolve()
-    write_text_if_changed(termsort_path, termsort_h)
-    emitted["termsort.h"] = termsort_path
-
-    cfg_h = LF.join(
-        [
-            "#ifndef NC_CONFIG_H",
-            "#define NC_CONFIG_H",
-            '#define PACKAGE "ncurses"',
-            '#define NCURSES_VERSION "6.5"',
-            "#define HAVE_STDINT_H 1",
-            "#define HAVE_INTTYPES_H 1",
-            "#define HAVE_LIMITS_H 1",
-            "#define HAVE_FCNTL_H 1",
-            "#define HAVE_SNPRINTF 1",
-            "#define HAVE_VSNPRINTF 1",
-            "#define HAVE_STRDUP 1",
-            "#define HAVE_STRSTR 1",
-            '#define SYSTEM_NAME "freebsd-win"',
-            "#endif",
-            "",
-        ]
-    )
-    for hdr_name, content in (
-        ("ncurses_cfg.h", cfg_h),
-        ("ncurses_def.h", f"#ifndef NCURSES_DEF_H{LF}#define NCURSES_DEF_H 1{LF}#endif{LF}"),
-    ):
-        hdr_path = (out_dir / hdr_name).resolve()
-        write_text_if_changed(hdr_path, content)
-        emitted[hdr_name] = hdr_path
-
+    emitted: dict[str, Path] = {
+        name: (out_dir / name).resolve()
+        for name in ("termsort.h", "ncurses_cfg.h", "ncurses_def.h")
+    }
     emitted.update(emit_curses_section3_sources(out_dir))
     return emitted
 
@@ -259,7 +227,7 @@ def _find_m4_binary(
 
 
 def generate_elftc_artifacts(freebsd_src: Path, out_dir: Path) -> dict[str, Path]:
-    """Generate ``native-elf-format.h``, ``libelftc_version.c``, ``m4`` C files, and ``sys/elf*.h``.
+    """Emit ``libelftc_version.c`` + ``m4`` C sources and delegate headers to CMake.
 
     Args:
         freebsd_src: Path to upstream ``../freebsd-src``.
@@ -269,22 +237,25 @@ def generate_elftc_artifacts(freebsd_src: Path, out_dir: Path) -> dict[str, Path
         Mapping of relative artifact keys to generated/staged ``Path``s.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    emitted: dict[str, Path] = {}
-
-    native_elf_h = LF.join(
-        [
-            "#ifndef NATIVE_ELF_FORMAT_H_",
-            "#define NATIVE_ELF_FORMAT_H_",
-            "#define ELFTC_CLASS ELFCLASS64",
-            "#define ELFTC_ARCH EM_X86_64",
-            "#define ELFTC_BYTEORDER ELFDATA2LSB",
-            "#endif",
-            "",
-        ]
+    _run_codegen_headers_cmake(
+        "elftc",
+        {
+            "FREEBSD_SRC_DIR": freebsd_src.resolve().as_posix(),
+            "FREEBSD_OUT_DIR": out_dir.resolve().as_posix(),
+        },
     )
-    native_path = (out_dir / "native-elf-format.h").resolve()
-    write_text_if_changed(native_path, native_elf_h)
-    emitted["native-elf-format.h"] = native_path
+    emitted: dict[str, Path] = {}
+    for rel_cand in (
+        "native-elf-format.h",
+        "_elftc.h",
+        "sys/elf32.h",
+        "sys/elf64.h",
+        "sys/elf_common.h",
+        "sys/elf_generic.h",
+    ):
+        cand_path = (out_dir / rel_cand).resolve()
+        if cand_path.is_file():
+            emitted[rel_cand] = cand_path
 
     ver_c = LF.join(
         [
@@ -299,60 +270,8 @@ def generate_elftc_artifacts(freebsd_src: Path, out_dir: Path) -> dict[str, Path
     write_text_if_changed(ver_path, ver_c)
     emitted["libelftc_version.c"] = ver_path
 
-    sys_src = freebsd_src / "sys" / "sys"
-    if sys_src.is_dir():
-        sys_dst = out_dir / "sys"
-        sys_dst.mkdir(parents=True, exist_ok=True)
-        for hdr in ("elf32.h", "elf64.h", "elf_common.h", "elf_generic.h"):
-            cand = sys_src / hdr
-            if cand.is_file():
-                dst = (sys_dst / hdr).resolve()
-                write_bytes_if_changed(dst, cand.read_bytes())
-                emitted[f"sys/{hdr}"] = dst
-
     m4_bin = _find_m4_binary()
     elftc_root = freebsd_src / "contrib" / "elftoolchain"
-    elftc_common_hdr = elftc_root / "common" / "_elftc.h"
-    if elftc_common_hdr.is_file():
-        elftc_txt = re.sub(
-            r"^#\s*define\s+ELFTC_NEED_BYTEORDER_EXTENSIONS\b.*$",
-            "/* ELFTC_NEED_BYTEORDER_EXTENSIONS provided by <sys/endian.h> */",
-            elftc_common_hdr.read_text(encoding="utf-8", errors="ignore"),
-            flags=re.MULTILINE,
-        )
-        elftc_txt += LF.join(
-            [
-                "",
-                "#ifndef ELFTC_VCSID",
-                "#define ELFTC_VCSID(id)",
-                "#endif",
-                "#ifndef ELFTC_GETPROGNAME",
-                "#define ELFTC_GETPROGNAME() getprogname()",
-                "#endif",
-                "#ifndef ELFTC_BYTE_ORDER_LITTLE_ENDIAN",
-                "#define ELFTC_BYTE_ORDER_LITTLE_ENDIAN 1234",
-                "#endif",
-                "#ifndef ELFTC_BYTE_ORDER_BIG_ENDIAN",
-                "#define ELFTC_BYTE_ORDER_BIG_ENDIAN 4321",
-                "#endif",
-                "#ifndef ELFTC_BYTE_ORDER",
-                "#define ELFTC_BYTE_ORDER ELFTC_BYTE_ORDER_LITTLE_ENDIAN",
-                "#endif",
-                "#ifndef ELFTC_HAVE_MMAP",
-                "#define ELFTC_HAVE_MMAP 0",
-                "#endif",
-                "#ifndef ELFTC_HAVE_STRMODE",
-                "#define ELFTC_HAVE_STRMODE 1",
-                "#endif",
-                "#ifndef roundup2",
-                "#define roundup2(x, y) (((x)+((y)-1))&(~((y)-1)))",
-                "#endif",
-                "",
-            ]
-        )
-        elftc_dst = (out_dir / "_elftc.h").resolve()
-        write_text_if_changed(elftc_dst, elftc_txt)
-        emitted["_elftc.h"] = elftc_dst
     if m4_bin is not None and elftc_root.is_dir():
         gensrcs_dir = out_dir / "gensrcs"
         gensrcs_dir.mkdir(parents=True, exist_ok=True)
@@ -396,8 +315,26 @@ def generate_elftc_artifacts(freebsd_src: Path, out_dir: Path) -> dict[str, Path
     return emitted
 
 
+LIBMD_HL_SPECS: tuple[tuple[str, int, str, str, str], ...] = (
+    ("md4hl.c", 16, "md4.h", "MD4", "MD4_CTX"),
+    ("md5hl.c", 16, "md5.h", "MD5", "MD5_CTX"),
+    ("rmd160hl.c", 20, "ripemd.h", "RIPEMD160_", "RIPEMD160_CTX"),
+    ("sha0hl.c", 20, "sha.h", "SHA_", "SHA_CTX"),
+    ("sha1hl.c", 20, "sha.h", "SHA1_", "SHA1_CTX"),
+    ("sha224hl.c", 28, "sha224.h", "SHA224_", "SHA224_CTX"),
+    ("sha256hl.c", 32, "sha256.h", "SHA256_", "SHA256_CTX"),
+    ("sha384hl.c", 48, "sha384.h", "SHA384_", "SHA384_CTX"),
+    ("sha512hl.c", 64, "sha512.h", "SHA512_", "SHA512_CTX"),
+    ("sha512t224hl.c", 28, "sha512t.h", "SHA512_224_", "SHA512_CTX"),
+    ("sha512t256hl.c", 32, "sha512t.h", "SHA512_256_", "SHA512_CTX"),
+    ("skein256hl.c", 32, "skein.h", "SKEIN256_", "SKEIN256_CTX"),
+    ("skein512hl.c", 64, "skein.h", "SKEIN512_", "SKEIN512_CTX"),
+    ("skein1024hl.c", 128, "skein.h", "SKEIN1024_", "SKEIN1024_CTX"),
+)
+
+
 def generate_libmd_artifacts(freebsd_src: Path, out_dir: Path) -> dict[str, Path]:
-    """Generate ``libmd`` ``*hl.c`` driver sources and stage ``sys/md4.h`` & ``sys/md5.h``.
+    """Emit ``libmd`` ``*hl.c`` C preprocessor drivers and delegate headers to CMake.
 
     Args:
         freebsd_src: Path to upstream ``../freebsd-src``.
@@ -407,329 +344,50 @@ def generate_libmd_artifacts(freebsd_src: Path, out_dir: Path) -> dict[str, Path
         Mapping of relative artifact keys to generated/staged ``Path``s.
     """
     emitted: dict[str, Path] = {}
+    _run_codegen_headers_cmake(
+        "libmd",
+        {
+            "FREEBSD_SRC_DIR": freebsd_src.resolve().as_posix(),
+            "FREEBSD_OUT_DIR": out_dir.resolve().as_posix(),
+        },
+    )
+    for rel_hdr in ("mdX.h", "sys/md4.h", "sys/md5.h"):
+        hdr_cand = (out_dir / rel_hdr).resolve()
+        if hdr_cand.is_file():
+            emitted[rel_hdr] = hdr_cand
+
     mdx_path = freebsd_src / "lib" / "libmd" / "mdXhl.c"
     if mdx_path.is_file():
         out_dir.mkdir(parents=True, exist_ok=True)
-        mdx_txt = mdx_path.read_text(encoding="utf-8", errors="ignore")
-        hl_specs: tuple[tuple[str, int, tuple[tuple[str, str], ...]], ...] = (
-            ("md4hl.c", 16, (("mdX", "md4"), ("MDX", "MD4"))),
-            ("md5hl.c", 16, (("mdX", "md5"), ("MDX", "MD5"))),
-            (
-                "rmd160hl.c",
-                20,
-                (("mdX", "ripemd"), ("MDX", "RIPEMD160_"), ("RIPEMD160__", "RIPEMD160_")),
-            ),
-            ("sha0hl.c", 20, (("mdX", "sha"), ("MDX", "SHA_"), ("SHA__", "SHA_"))),
-            ("sha1hl.c", 20, (("mdX", "sha"), ("MDX", "SHA1_"), ("SHA1__", "SHA1_"))),
-            (
-                "sha224hl.c",
-                28,
-                (("mdX", "sha224"), ("MDX", "SHA224_"), ("SHA224__", "SHA224_")),
-            ),
-            (
-                "sha256hl.c",
-                32,
-                (("mdX", "sha256"), ("MDX", "SHA256_"), ("SHA256__", "SHA256_")),
-            ),
-            (
-                "sha384hl.c",
-                48,
-                (("mdX", "sha384"), ("MDX", "SHA384_"), ("SHA384__", "SHA384_")),
-            ),
-            (
-                "sha512hl.c",
-                64,
-                (("mdX", "sha512"), ("MDX", "SHA512_"), ("SHA512__", "SHA512_")),
-            ),
-            (
-                "sha512t224hl.c",
-                28,
-                (
-                    ("mdX", "sha512t"),
-                    ("MDX", "SHA512_224_"),
-                    ("SHA512_224__", "SHA512_224_"),
-                    ("SHA512_224_CTX", "SHA512_CTX"),
-                ),
-            ),
-            (
-                "sha512t256hl.c",
-                32,
-                (
-                    ("mdX", "sha512t"),
-                    ("MDX", "SHA512_256_"),
-                    ("SHA512_256__", "SHA512_256_"),
-                    ("SHA512_256_CTX", "SHA512_CTX"),
-                ),
-            ),
-            (
-                "skein256hl.c",
-                32,
-                (("mdX", "skein"), ("MDX", "SKEIN256_"), ("SKEIN256__", "SKEIN256_")),
-            ),
-            (
-                "skein512hl.c",
-                64,
-                (("mdX", "skein"), ("MDX", "SKEIN512_"), ("SKEIN512__", "SKEIN512_")),
-            ),
-            (
-                "skein1024hl.c",
-                128,
-                (("mdX", "skein"), ("MDX", "SKEIN1024_"), ("SKEIN1024__", "SKEIN1024_")),
-            ),
-        )
-        for fn, length, repls in hl_specs:
-            rendered = f"#define LENGTH {length}{LF}" + mdx_txt
-            for old_s, new_s in repls:
-                rendered = rendered.replace(old_s, new_s)
+        mdx_posix = mdx_path.resolve().as_posix()
+        for fn, length, hdr_include, pfx, ctx_type in LIBMD_HL_SPECS:
+            driver_c = LF.join(
+                [
+                    f"#define LENGTH {length}",
+                    f'#define FBSD_MDX_HEADER "{hdr_include}"',
+                    f"#define MDX_CTX {ctx_type}",
+                    f"#define MDXInit {pfx}Init",
+                    f"#define MDXUpdate {pfx}Update",
+                    f"#define MDXFinal {pfx}Final",
+                    f"#define MDXEnd {pfx}End",
+                    f"#define MDXFd {pfx}Fd",
+                    f"#define MDXFdChunk {pfx}FdChunk",
+                    f"#define MDXFile {pfx}File",
+                    f"#define MDXFileChunk {pfx}FileChunk",
+                    f"#define MDXData {pfx}Data",
+                    f'#include "{mdx_posix}"',
+                    "",
+                ]
+            )
             dst = (out_dir / fn).resolve()
-            write_text_if_changed(dst, rendered)
+            write_text_if_changed(dst, driver_c)
             emitted[fn] = dst
-
-    sys_src = freebsd_src / "sys" / "sys"
-    if sys_src.is_dir():
-        sys_dst = out_dir / "sys"
-        sys_dst.mkdir(parents=True, exist_ok=True)
-        for hdr_name in ("md4.h", "md5.h"):
-            cand = sys_src / hdr_name
-            if cand.is_file():
-                dst = (sys_dst / hdr_name).resolve()
-                write_bytes_if_changed(dst, cand.read_bytes())
-                emitted[f"sys/{hdr_name}"] = dst
-    return emitted
-
-
-def stage_section3_upstream_headers(freebsd_src: Path, codegen_root: Path) -> dict[str, Path]:
-    """Stage adjusted ``regex.h``, ``magic.h``, and SSL-free ``ldns/*.h`` headers.
-
-    Args:
-        freebsd_src: Path to upstream ``../freebsd-src``.
-        codegen_root: Root ``freebsd_generated/codegen`` directory.
-
-    Returns:
-        Mapping of relative artifact keys to generated/staged ``Path``s.
-    """
-    emitted: dict[str, Path] = {}
-
-    regex_in = freebsd_src / "include" / "regex.h"
-    if regex_in.is_file():
-        rx_dir = codegen_root / "libregex"
-        rx_dir.mkdir(parents=True, exist_ok=True)
-        rx_txt = regex_in.read_text(encoding="utf-8", errors="ignore").replace(
-            "#include <sys/_types.h>",
-            "#include <sys/types.h>",
-        )
-        prefix = LF.join(
-            [
-                "#include <sys/types.h>",
-                "#include <stddef.h>",
-                "#ifndef __off_t",
-                "#define __off_t off_t",
-                "#endif",
-                "#ifndef __size_t",
-                "#define __size_t size_t",
-                "#endif",
-                "",
-            ]
-        )
-        rx_dst = (rx_dir / "regex.h").resolve()
-        write_text_if_changed(rx_dst, prefix + rx_txt)
-        emitted["codegen/libregex/regex.h"] = rx_dst
-
-    magic_in = freebsd_src / "contrib" / "file" / "src" / "magic.h.in"
-    if magic_in.is_file():
-        mg_dir = codegen_root / "libmagic"
-        mg_dir.mkdir(parents=True, exist_ok=True)
-        mg_txt = magic_in.read_text(encoding="utf-8", errors="ignore").replace("X.YY", "545")
-        mg_dst = (mg_dir / "magic.h").resolve()
-        write_text_if_changed(mg_dst, mg_txt)
-        emitted["codegen/libmagic/magic.h"] = mg_dst
-
-    ldns_hdr_dir = freebsd_src / "contrib" / "ldns" / "ldns"
-    if ldns_hdr_dir.is_dir():
-        ldns_out = codegen_root / "ldns" / "ldns"
-        ldns_out.mkdir(parents=True, exist_ok=True)
-        ldns_data_prefix = (
-            LF.join(
-                [
-                    "#ifndef _FBSD_LDNS_DATA",
-                    "#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__)",
-                    "#if defined(fbsd_libldns_EXPORTS)",
-                    "#define _FBSD_LDNS_DATA extern __declspec(dllexport)",
-                    "#elif !defined(FBSD_LDNS_STATIC)",
-                    "#define _FBSD_LDNS_DATA extern __declspec(dllimport)",
-                    "#else",
-                    "#define _FBSD_LDNS_DATA extern",
-                    "#endif",
-                    "#else",
-                    "#define _FBSD_LDNS_DATA extern",
-                    "#endif",
-                    "#endif",
-                    "",
-                ]
-            )
-            + LF
-        )
-        for hdr_file in sorted(ldns_hdr_dir.glob("*.h")):
-            txt = hdr_file.read_text(encoding="utf-8", errors="ignore")
-            txt = re.sub(
-                r"^#define\s+(HAVE_SSL|USE_DANE|USE_DSA|USE_ED25519|USE_ED448|"
-                r"USE_GOST|USE_ECDSA|HAVE_B64_NTOP|HAVE_B64_PTON|"
-                r"HAVE_ATTR_FORMAT|HAVE_ATTR_UNUSED)\b.*$",
-                r"#undef \1",
-                txt,
-                flags=re.MULTILINE,
-            )
-            txt = re.sub(
-                r"(#define\s+LDNS_BUILD_CONFIG_(?:HAVE_SSL|USE_DANE|USE_DSA|"
-                r"USE_ED25519|USE_ED448|HAVE_ATTR_FORMAT|HAVE_ATTR_UNUSED)\s+)1",
-                r"\g<1>0",
-                txt,
-            )
-            if hdr_file.name in ("keys.h", "error.h", "ldns.h", "host2str.h", "rbtree.h"):
-                txt = ldns_data_prefix + re.sub(
-                    r"^extern\s+((?:const\s+)?ldns_(?:lookup_table|output_format|rbnode_t)\b)",
-                    r"_FBSD_LDNS_DATA \1",
-                    txt,
-                    flags=re.MULTILINE,
-                )
-            if hdr_file.name == "config.h":
-                txt = f"#include <stdio.h>{LF}#include <unistd.h>{LF}" + txt.replace(
-                    "#define random(x) rand(x)", "/* random kept */"
-                ).replace("#define srandom(x) srand(x)", "/* srandom kept */")
-            dst = (ldns_out / hdr_file.name).resolve()
-            write_text_if_changed(dst, txt)
-            emitted[f"codegen/ldns/ldns/{hdr_file.name}"] = dst
-
-    fetch_hdr_in = freebsd_src / "lib" / "libfetch" / "fetch.h"
-    if fetch_hdr_in.is_file():
-        fetch_out = codegen_root / "libfetch"
-        fetch_out.mkdir(parents=True, exist_ok=True)
-        fetch_prefix = (
-            LF.join(
-                [
-                    "#ifndef _FBSD_FETCH_DATA",
-                    "#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__)",
-                    "#if defined(fbsd_libfetch_EXPORTS)",
-                    "#define _FBSD_FETCH_DATA extern __declspec(dllexport)",
-                    "#elif !defined(FBSD_FETCH_STATIC)",
-                    "#define _FBSD_FETCH_DATA extern __declspec(dllimport)",
-                    "#else",
-                    "#define _FBSD_FETCH_DATA extern",
-                    "#endif",
-                    "#else",
-                    "#define _FBSD_FETCH_DATA extern",
-                    "#endif",
-                    "#endif",
-                    "",
-                ]
-            )
-            + LF
-        )
-        fetch_txt = fetch_hdr_in.read_text(encoding="utf-8", errors="ignore")
-        fetch_txt = re.sub(
-            r"^extern\s+((?:auth_t|int|char)\s+fetch)",
-            r"_FBSD_FETCH_DATA \1",
-            fetch_txt,
-            flags=re.MULTILINE,
-        )
-        fetch_dst = (fetch_out / "fetch.h").resolve()
-        write_text_if_changed(fetch_dst, fetch_prefix + fetch_txt)
-        emitted["codegen/libfetch/fetch.h"] = fetch_dst
-
-    dpv_hdr_in = freebsd_src / "lib" / "libdpv" / "dpv.h"
-    if dpv_hdr_in.is_file():
-        dpv_out = codegen_root / "libdpv"
-        dpv_out.mkdir(parents=True, exist_ok=True)
-        dpv_prefix = (
-            LF.join(
-                [
-                    "#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__)",
-                    "#if defined(fbsd_libdpv_EXPORTS)",
-                    "#define _FBSD_DPV_DATA extern __declspec(dllexport)",
-                    "#elif !defined(FBSD_DPV_STATIC)",
-                    "#define _FBSD_DPV_DATA extern __declspec(dllimport)",
-                    "#else",
-                    "#define _FBSD_DPV_DATA extern",
-                    "#endif",
-                    "#else",
-                    "#define _FBSD_DPV_DATA extern",
-                    "#endif",
-                    "",
-                ]
-            )
-            + LF
-        )
-        dpv_txt = dpv_hdr_in.read_text(encoding="utf-8", errors="ignore")
-        for sym in ("long long dpv_overall_read;", "int dpv_interrupt;", "int dpv_abort;"):
-            dpv_txt = dpv_txt.replace(f"extern {sym}", f"_FBSD_DPV_DATA {sym}")
-        dpv_dst = (dpv_out / "dpv.h").resolve()
-        write_text_if_changed(dpv_dst, dpv_prefix + dpv_txt)
-        emitted["codegen/libdpv/dpv.h"] = dpv_dst
-
-    nbsd_in = freebsd_src / "lib" / "libnetbsd"
-    if nbsd_in.is_dir():
-        nbsd_out = codegen_root / "libnetbsd"
-        nbsd_out.mkdir(parents=True, exist_ok=True)
-        for hname in ("efun.h", "util.h", "sha2.h"):
-            src_h = nbsd_in / hname
-            if src_h.is_file():
-                dst_h = (nbsd_out / hname).resolve()
-                write_text_if_changed(
-                    dst_h,
-                    src_h.read_text(encoding="utf-8", errors="ignore"),
-                )
-                emitted[f"codegen/libnetbsd/{hname}"] = dst_h
-
-    obsd_in = freebsd_src / "lib" / "libopenbsd"
-    if obsd_in.is_dir():
-        obsd_out = codegen_root / "libopenbsd"
-        obsd_out.mkdir(parents=True, exist_ok=True)
-        for hname in ("imsg.h", "ohash.h"):
-            src_h = obsd_in / hname
-            if src_h.is_file():
-                dst_h = (obsd_out / hname).resolve()
-                write_text_if_changed(
-                    dst_h,
-                    src_h.read_text(encoding="utf-8", errors="ignore"),
-                )
-                emitted[f"codegen/libopenbsd/{hname}"] = dst_h
-
-    lzma_base = freebsd_src / "contrib" / "xz" / "src" / "liblzma"
-    if lzma_base.is_dir():
-        lzma_out = codegen_root / "liblzma"
-        lzma_out.mkdir(parents=True, exist_ok=True)
-        for rel_h in ("common/common.h", "lz/lz_decoder.h"):
-            src_h = lzma_base / rel_h
-            if src_h.is_file():
-                htxt = src_h.read_text(encoding="utf-8", errors="ignore")
-                htxt = re.sub(
-                    r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\\\n"
-                    r"[ \t]*\(([A-Za-z_][A-Za-z0-9_]*)\)[ \t]*\{((?:\\\n|[^}\n])*)\}",
-                    lambda m: (
-                        f"static __inline {m.group(2)} _fbsd_clit_{m.group(1)}(void) {{\n"
-                        f"    {m.group(2)} _v = {{ 0 }};\n"
-                        + "".join(
-                            f"    _v.{fm.group(1)} = {fm.group(2).strip()};\n"
-                            for fm in re.finditer(
-                                r"\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^,]+)",
-                                re.sub(r"\\\s*\n", "\n", m.group(3)),
-                            )
-                        )
-                        + "    return _v;\n}\n"
-                        f"#define {m.group(1)} (_fbsd_clit_{m.group(1)}())"
-                    ),
-                    htxt,
-                    flags=re.MULTILINE,
-                )
-                dst_h = (lzma_out / Path(rel_h).name).resolve()
-                write_text_if_changed(dst_h, htxt)
-                emitted[f"codegen/liblzma/{Path(rel_h).name}"] = dst_h
 
     return emitted
 
 
 def stage_iconv_citrus_headers(freebsd_src: Path, out_dir: Path) -> dict[str, Path]:
-    """Stage Citrus ``iconv`` headers from ``lib/libc/iconv`` into ``out_dir``.
+    """Delegate Citrus ``iconv`` header staging to ``cmake/FreeBsdCodegenHeaders.cmake``.
 
     Args:
         freebsd_src: Path to upstream ``../freebsd-src``.
@@ -738,28 +396,27 @@ def stage_iconv_citrus_headers(freebsd_src: Path, out_dir: Path) -> dict[str, Pa
     Returns:
         Mapping of staged header names to their resolved ``Path``s.
     """
-    iconv_src = freebsd_src / "lib" / "libc" / "iconv"
-    if not iconv_src.is_dir():
+    _run_codegen_headers_cmake(
+        "iconv",
+        {
+            "FREEBSD_SRC_DIR": freebsd_src.resolve().as_posix(),
+            "FREEBSD_OUT_DIR": out_dir.resolve().as_posix(),
+        },
+    )
+    if not out_dir.is_dir():
         return {}
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    emitted: dict[str, Path] = {}
-    for hdr_file in sorted(iconv_src.glob("*.h")):
-        dst = (out_dir / hdr_file.name).resolve()
-        write_bytes_if_changed(dst, hdr_file.read_bytes())
-        emitted[hdr_file.name] = dst
-    return emitted
+    return {p.name: p.resolve() for p in sorted(out_dir.iterdir()) if p.is_file()}
 
 
 def generate_contrib_config_header(lib_name: str, version: str = "15.0.0") -> str:
-    """Generate a portable ``_WIN32`` / ``__DOS__`` / POSIX ``config.h`` for ``lib_name``.
+    """Delegate contrib ``config.h`` rendering to ``cmake/FreeBsdCodegenHeaders.cmake``.
 
     Args:
         lib_name: Canonical library name (one of ``CONTRIB_CONFIG_LIBS``).
         version: Version string embedded in ``PACKAGE_VERSION``.
 
     Returns:
-        Generated C ``config.h`` content string.
+        CMake-generated ``config.h`` content string.
 
     Raises:
         FreeBsdPortError: If ``lib_name`` is not a recognized contrib config target.
@@ -769,228 +426,17 @@ def generate_contrib_config_header(lib_name: str, version: str = "15.0.0") -> st
             ErrorCode.CODEGEN_FAILURE,
             f"Unsupported contrib config.h target: {lib_name!r}",
         )
-
-    upper_guard = re.sub(r"[^A-Z0-9_]", "_", lib_name.upper())
-    common = [
-        f"#ifndef FBSD_{upper_guard}_CONFIG_H_",
-        f"#define FBSD_{upper_guard}_CONFIG_H_",
-        f'#define PACKAGE "{lib_name}"',
-        f'#define PACKAGE_NAME "{lib_name}"',
-        f'#define PACKAGE_VERSION "{version}"',
-        '#define PACKAGE_URL "https://www.freebsd.org/"',
-        '#define PACKAGE_BUGREPORT "https://www.freebsd.org/"',
-        f'#define VERSION "{version}"',
-        "#define HAVE_CTYPE_H 1",
-        "#define HAVE_STDARG_H 1",
-        "#define HAVE_STDBOOL_H 1",
-        "#define HAVE__BOOL 1",
-        "#define HAVE_STDINT_H 1",
-        "#define HAVE_INTTYPES_H 1",
-        "#define HAVE_STDLIB_H 1",
-        "#define HAVE_STRING_H 1",
-        "#define HAVE_LIMITS_H 1",
-        "#define HAVE_LOCALE_H 1",
-        "#define HAVE_SIGNAL_H 1",
-        "#define HAVE_TIME_H 1",
-        "#define HAVE_WCHAR_H 1",
-        "#define HAVE_WCTYPE_H 1",
-        "#define HAVE_ERRNO_H 1",
-        "#define HAVE_FCNTL_H 1",
-        "#define HAVE_SYS_STAT_H 1",
-        "#define HAVE_SYS_TYPES_H 1",
-        "#define HAVE_MEMMOVE 1",
-        "#define HAVE_MEMSET 1",
-        "#define HAVE_STRERROR 1",
-        "#define HAVE_STRRCHR 1",
-        "#define HAVE_SNPRINTF 1",
-        "#define HAVE_VSNPRINTF 1",
-        "#define HAVE_STRLCPY 1",
-        "#define HAVE_STRLCAT 1",
-        "#define HAVE_STRNDUP 1",
-        "#define HAVE_STRCASESTR 1",
-        "#define HAVE_ASPRINTF 1",
-        "#define HAVE_VASPRINTF 1",
-        "#define HAVE_GETLINE 1",
-        "#if !defined(_WIN32) && !defined(__DOS__)",
-        "#define HAVE_UNISTD_H 1",
-        "#define HAVE_PTHREAD_H 1",
-        "#define HAVE_DIRENT_H 1",
-        "#define HAVE_GRP_H 1",
-        "#define HAVE_PWD_H 1",
-        "#define HAVE_REGEX_H 1",
-        "#define HAVE_SYS_IOCTL_H 1",
-        "#define HAVE_SYS_PARAM_H 1",
-        "#define HAVE_SYS_TIME_H 1",
-        "#define HAVE_SYS_UTSNAME_H 1",
-        "#define HAVE_SYS_WAIT_H 1",
-        "#define HAVE_UTIME_H 1",
-        "#define HAVE_UTIMES 1",
-        "#define HAVE_CTIME_R 1",
-        "#define HAVE_ASCTIME_R 1",
-        "#define HAVE_GMTIME_R 1",
-        "#define HAVE_LOCALTIME_R 1",
-        "#define HAVE_DPRINTF 1",
-        "#define HAVE_PREAD 1",
-        "#define HAVE_STRUCT_TIMESPEC 1",
-        "#else",
-        "#define HAVE_PREAD 1",
-        "#define HAVE_UTIMES 1",
-        "#define HAVE_STRUCT_TIMESPEC 1",
-        "#endif",
-    ]
-    if lib_name == "libarchive":
-        common.extend(
-            [
-                "#define __LIBARCHIVE_CONFIG_H_INCLUDED 1",
-                "#define HAVE_DECL_SIZE_MAX 1",
-                "#define HAVE_DECL_SSIZE_MAX 1",
-                "#define HAVE_DECL_UINT32_MAX 1",
-                "#define HAVE_DECL_INT32_MAX 1",
-                "#define HAVE_DECL_INT32_MIN 1",
-                "#define HAVE_DECL_UINT64_MAX 1",
-                "#define HAVE_DECL_INT64_MAX 1",
-                "#define HAVE_DECL_INT64_MIN 1",
-                "#define HAVE_DECL_UINTMAX_MAX 1",
-                "#define HAVE_DECL_INTMAX_MAX 1",
-                "#define HAVE_DECL_INTMAX_MIN 1",
-                "#define HAVE_WCSCPY 1",
-                "#define HAVE_WCSLEN 1",
-                "#define HAVE_WCSCMP 1",
-                "#define HAVE_WMEMCMP 1",
-                "#define HAVE_WMEMCPY 1",
-                "#define HAVE_WMEMMOVE 1",
-                "#define HAVE_ZLIB_H 1",
-                "#define HAVE_BZLIB_H 1",
-                "#define HAVE_LZMA_H 1",
-                "#define HAVE_ZSTD_H 1",
-                "#define HAVE_ZSTD_COMPRESSSTREAM 1",
-                "#define HAVE_EXPAT_H 1",
-                "#define HAVE_BSDXML_H 1",
-                "#define HAVE_FNMATCH 1",
-                "#define HAVE_FNMATCH_H 1",
-                "#if defined(_WIN32)",
-                "#define HAVE_WINDOWS_H 1",
-                "#define HAVE_BCRYPT_H 1",
-                "#define HAVE_IO_H 1",
-                "#define HAVE_DIRECT_H 1",
-                "#define HAVE_PROCESS_H 1",
-                "#define HAVE_WINCRYPT_H 1",
-                "#define HAVE__GMTIME64_S 1",
-                "#define HAVE__LOCALTIME64_S 1",
-                "#define HAVE__MKGMTIME 1",
-                "#define HAVE__GET_TIMEZONE 1",
-                "#elif defined(__DOS__)",
-                "#define HAVE_DIRENT_H 1",
-                "#define HAVE_FCHDIR 1",
-                "#define HAVE_FCNTL 1",
-                "#define HAVE_FORK 1",
-                "#define HAVE_GRP_H 1",
-                "#define HAVE_PIPE 1",
-                "#define HAVE_PWD_H 1",
-                "#define HAVE_SYS_WAIT_H 1",
-                "#define HAVE_UNISTD_H 1",
-                "#else",
-                "#define HAVE_CHOWN 1",
-                "#define HAVE_CHROOT 1",
-                "#define HAVE_FCHDIR 1",
-                "#define HAVE_FCHMOD 1",
-                "#define HAVE_FCHOWN 1",
-                "#define HAVE_FCNTL 1",
-                "#define HAVE_FORK 1",
-                "#define HAVE_FSEEKO 1",
-                "#define HAVE_FSTAT 1",
-                "#define HAVE_FTRUNCATE 1",
-                "#define HAVE_GETEUID 1",
-                "#define HAVE_GETPID 1",
-                "#define HAVE_LINK 1",
-                "#define HAVE_LSTAT 1",
-                "#define HAVE_LUTIMES 1",
-                "#define HAVE_MKDIR 1",
-                "#define HAVE_MKFIFO 1",
-                "#define HAVE_MKNOD 1",
-                "#define HAVE_PIPE 1",
-                "#define HAVE_READLINK 1",
-                "#define HAVE_SELECT 1",
-                "#define HAVE_SETENV 1",
-                "#define HAVE_STRERROR_R 1",
-                "#define HAVE_SYMLINK 1",
-                "#define HAVE_TIMEGM 1",
-                "#define HAVE_TZSET 1",
-                "#define HAVE_UNSETENV 1",
-                "#define HAVE_UTIME 1",
-                "#define HAVE_UTIMES 1",
-                "#define HAVE_VFORK 1",
-                "#endif",
-            ]
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        out_path = Path(tmp_dir) / "config.out"
+        _run_codegen_headers_cmake(
+            "contrib_config",
+            {
+                "FREEBSD_LIB_NAME": lib_name,
+                "FREEBSD_OUTPUT": out_path.as_posix(),
+                "FREEBSD_VERSION": version,
+            },
         )
-    elif lib_name == "liblzma":
-        common.extend(
-            [
-                "#define ASSUME_RAM 128",
-                "#define HAVE_ENCODERS 1",
-                "#define HAVE_DECODERS 1",
-                "#define HAVE_ENCODER_LZMA1 1",
-                "#define HAVE_ENCODER_LZMA2 1",
-                "#define HAVE_ENCODER_DELTA 1",
-                "#define HAVE_ENCODER_X86 1",
-                "#define HAVE_ENCODER_ARM 1",
-                "#define HAVE_ENCODER_ARMTHUMB 1",
-                "#define HAVE_ENCODER_ARM64 1",
-                "#define HAVE_ENCODER_POWERPC 1",
-                "#define HAVE_ENCODER_IA64 1",
-                "#define HAVE_ENCODER_SPARC 1",
-                "#define HAVE_ENCODER_RISCV 1",
-                "#define HAVE_DECODER_LZMA1 1",
-                "#define HAVE_DECODER_LZMA2 1",
-                "#define HAVE_DECODER_DELTA 1",
-                "#define HAVE_DECODER_X86 1",
-                "#define HAVE_DECODER_ARM 1",
-                "#define HAVE_DECODER_ARMTHUMB 1",
-                "#define HAVE_DECODER_ARM64 1",
-                "#define HAVE_DECODER_POWERPC 1",
-                "#define HAVE_DECODER_IA64 1",
-                "#define HAVE_DECODER_SPARC 1",
-                "#define HAVE_DECODER_RISCV 1",
-                "#define HAVE_MF_HC3 1",
-                "#define HAVE_MF_HC4 1",
-                "#define HAVE_MF_BT2 1",
-                "#define HAVE_MF_BT3 1",
-                "#define HAVE_MF_BT4 1",
-                "#define HAVE_CHECK_CRC32 1",
-                "#define HAVE_CHECK_CRC64 1",
-                "#define HAVE_CHECK_SHA256 1",
-                "#define HAVE_SHA256_H 1",
-                "#define HAVE_SHA256_CTX 1",
-                "#define HAVE_SHA256_INIT 1",
-                "#ifdef __APPLE__",
-                "#undef HAVE_CLOCK_GETTIME",
-                "#endif",
-                "#if defined(_WIN32)",
-                "#define MYTHREAD_VISTA 1",
-                "#elif !defined(__DOS__)",
-                "#define MYTHREAD_POSIX 1",
-                "#endif",
-            ]
-        )
-    elif lib_name == "libmagic":
-        common.extend(
-            [
-                "#ifndef MAGIC",
-                '#define MAGIC "/usr/share/misc/magic"',
-                "#endif",
-            ]
-        )
-    elif lib_name == "pkgconf":
-        common.extend(
-            [
-                '#define PKG_DEFAULT_PATH "/usr/local/libdata/pkgconfig:/usr/libdata/pkgconfig"',
-                '#define PERSONALITY_PATH "/usr/local/share/pkgconfig/personality.d"',
-                '#define SYSTEM_LIBDIR "/usr/lib"',
-                '#define SYSTEM_INCLUDEDIR "/usr/include"',
-            ]
-        )
-    common.extend(["#endif", ""])
-    return LF.join(common)
+        return out_path.read_text(encoding="utf-8")
 
 
 def generate_msvc_def_file(
@@ -1030,243 +476,8 @@ def generate_msvc_def_file(
     return LF.join(lines) + LF
 
 
-def generate_getaddrinfo_tables_h(sys_socket_h: Path) -> str:
-    """Generate ``tables.h`` for ``usr.bin/getaddrinfo`` from ``sys/sys/socket.h``.
-
-    Emits ``#ifdef``-guarded ``AF_*`` and ``SOCK_*`` designated initializers so
-    ``getaddrinfo(1)`` compiles cleanly across FreeBSD, macOS, Linux, Windows,
-    and 32-bit DOS.
-
-    Args:
-        sys_socket_h: Path to ``freebsd-src/sys/sys/socket.h``.
-
-    Returns:
-        Generated C header text defining ``address_families`` and ``socket_types``.
-    """
-    afs: list[str] = []
-    socktypes: list[str] = []
-    define_re = re.compile(r"^#\s*define\s+([A-Z0-9_]+)\s+([0-9]+)\b")
-    for raw in sys_socket_h.read_text(encoding="utf-8", errors="ignore").splitlines():
-        m = define_re.match(raw.strip())
-        if m is None:
-            continue
-        sym = m.group(1)
-        if sym.startswith("AF_") and sym != "AF_MAX" and sym[3:] not in afs:
-            afs.append(sym[3:])
-        elif sym.startswith("SOCK_") and sym != "SOCK_MAXADDRLEN" and sym[5:] not in socktypes:
-            socktypes.append(sym[5:])
-
-    lines = [
-        "/* Generated by scripts/codegen_helpers.py from sys/sys/socket.h */",
-        "static const char *const address_families[] = {",
-    ]
-    for af in afs:
-        lines.append(f"#ifdef AF_{af}")
-        lines.append(f'    [AF_{af}] = "{af.lower()}",')
-        lines.append("#endif")
-    lines.extend(['    [0] = "unspec",', "};", "", "static const char *const socket_types[] = {"])
-    for st in socktypes:
-        lines.append(f"#ifdef SOCK_{st}")
-        lines.append(f'    [SOCK_{st}] = "{st.lower()}",')
-        lines.append("#endif")
-    lines.extend(["};", ""])
-    return LF.join(lines)
-
-
-def emit_compile_et_headers(out_dir: Path) -> dict[str, Path]:
-    """Emit portable Heimdal ``getarg.h``, ``roken.h``, and ``parse.h`` for ``compile_et``.
-
-    Args:
-        out_dir: Destination ``codegen/compile_et`` directory.
-
-    Returns:
-        Mapping of relative artifact names to written paths.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    getarg_h = LF.join(
-        [
-            "#ifndef FBSD_COMPILE_ET_GETARG_H_",
-            "#define FBSD_COMPILE_ET_GETARG_H_",
-            "#include <stdio.h>",
-            "#include <string.h>",
-            "enum { arg_flag = 1 };",
-            "struct getargs {",
-            "    const char *long_name;",
-            "    char short_name;",
-            "    int type;",
-            "    void *value;",
-            "    const char *help;",
-            "};",
-            "static __inline void arg_printusage(const struct getargs *args, size_t num_args,",
-            "                                    const char *progname, const char *extra) {",
-            "    size_t i;",
-            '    fprintf(stderr, "Usage: %s [options] %s\\n",',
-            '            progname ? progname : "compile_et", extra ? extra : "");',
-            "    for (i = 0; i < num_args; ++i) {",
-            "        if (args[i].long_name)",
-            '            fprintf(stderr, "  --%s\\n", args[i].long_name);',
-            "    }",
-            "}",
-            "static __inline int getarg(const struct getargs *args, size_t num_args,",
-            "                           int argc, char **argv, int *optidx) {",
-            "    int idx = (optidx && *optidx > 0) ? *optidx : 1;",
-            "    while (idx < argc && argv[idx][0] == '-') {",
-            "        size_t i;",
-            "        int matched = 0;",
-            '        if (strcmp(argv[idx], "--") == 0) { idx++; break; }',
-            "        for (i = 0; i < num_args; ++i) {",
-            '            if ((args[i].long_name && strncmp(argv[idx], "--", 2) == 0 &&',
-            "                 strcmp(argv[idx] + 2, args[i].long_name) == 0) ||",
-            "                (args[i].short_name && argv[idx][1] == args[i].short_name &&",
-            "                 argv[idx][2] == '\\0')) {",
-            "                if (args[i].value) *(int *)args[i].value = 1;",
-            "                matched = 1;",
-            "                break;",
-            "            }",
-            "        }",
-            "        if (!matched) return 1;",
-            "        idx++;",
-            "    }",
-            "    if (optidx) *optidx = idx;",
-            "    return 0;",
-            "}",
-            "#endif",
-            "",
-        ]
-    )
-    roken_h = LF.join(
-        [
-            "#ifndef FBSD_COMPILE_ET_ROKEN_H_",
-            "#define FBSD_COMPILE_ET_ROKEN_H_",
-            "#include <stdio.h>",
-            "#include <stdlib.h>",
-            "#include <string.h>",
-            "static __inline void print_version(const char *progname) {",
-            '    printf("%s (FreeBSD 15.0 com_err)\\n", progname ? progname : "compile_et");',
-            "}",
-            "#endif",
-            "",
-        ]
-    )
-    parse_h = LF.join(
-        [
-            "#ifndef FBSD_COMPILE_ET_PARSE_H_",
-            "#define FBSD_COMPILE_ET_PARSE_H_",
-            "#if !defined(YYBYACC) && !defined(YYBISON)",
-            "#define yyparse fbsd_et_hide_yyparse",
-            '#include "parse.tab.h"',
-            "#undef yyparse",
-            "#ifdef YYDEBUG",
-            "#undef YYDEBUG",
-            "#endif",
-            "#else",
-            '#include "parse.tab.h"',
-            "#endif",
-            "#endif",
-            "",
-        ]
-    )
-    emitted: dict[str, Path] = {}
-    for name, txt in (("getarg.h", getarg_h), ("roken.h", roken_h), ("parse.h", parse_h)):
-        dst = (out_dir / name).resolve()
-        write_text_if_changed(dst, txt)
-        emitted[name] = dst
-    return emitted
-
-
-def emit_localedef_bootstrap_headers(freebsd_src: Path, out_dir: Path) -> dict[str, Path]:
-    """Emit portable out-of-tree ``localedef`` bootstrap headers without ``#include_next``.
-
-    Stages non-standard ``usr.bin/localedef/bootstrap`` headers into ``out_dir``
-    while omitting ``ctype.h`` and ``limits.h`` (whose ``#include_next``
-    directives fail on MSVC and OpenWatcom) and emitting a self-contained
-    FreeBSD ``_ctype.h`` bitmask table.
-
-    Args:
-        freebsd_src: Root path of ``../freebsd-src``.
-        out_dir: Destination ``codegen/localedef`` directory.
-
-    Returns:
-        Mapping of relative artifact names to written ``Path`` objects.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    emitted: dict[str, Path] = {}
-    ctype_priv_h = LF.join(
-        [
-            "#ifndef FBSD_LOCALEDEF_UNDERSCORE_CTYPE_H_",
-            "#define FBSD_LOCALEDEF_UNDERSCORE_CTYPE_H_",
-            "#ifndef __FreeBSD__",
-            "typedef int __ct_rune_t;",
-            "typedef __ct_rune_t __rune_t;",
-            "typedef __ct_rune_t __wint_t;",
-            "#endif",
-            "#ifdef __APPLE__",
-            "int isalnum(int);",
-            "int isalpha(int);",
-            "int isascii(int);",
-            "int isblank(int);",
-            "int iscntrl(int);",
-            "int isdigit(int);",
-            "int isgraph(int);",
-            "int islower(int);",
-            "int isprint(int);",
-            "int ispunct(int);",
-            "int isspace(int);",
-            "int isupper(int);",
-            "int isxdigit(int);",
-            "int tolower(int);",
-            "int toupper(int);",
-            "#endif",
-            "#ifdef __isctype",
-            "#undef __isctype",
-            "#endif",
-            "#define _CTYPE_A   0x00000100L",
-            "#define _CTYPE_C   0x00000200L",
-            "#define _CTYPE_D   0x00000400L",
-            "#define _CTYPE_G   0x00000800L",
-            "#define _CTYPE_L   0x00001000L",
-            "#define _CTYPE_P   0x00002000L",
-            "#define _CTYPE_S   0x00004000L",
-            "#define _CTYPE_U   0x00008000L",
-            "#define _CTYPE_X   0x00010000L",
-            "#define _CTYPE_B   0x00020000L",
-            "#define _CTYPE_R   0x00040000L",
-            "#define _CTYPE_I   0x00080000L",
-            "#define _CTYPE_T   0x00100000L",
-            "#define _CTYPE_Q   0x00200000L",
-            "#define _CTYPE_N   0x00400000L",
-            "#define _CTYPE_SW0 0x20000000L",
-            "#define _CTYPE_SW1 0x40000000L",
-            "#define _CTYPE_SW2 0x80000000L",
-            "#define _CTYPE_SW3 0xc0000000L",
-            "#define _CTYPE_SWM 0xe0000000L",
-            "#define _CTYPE_SWS 30",
-            "#endif",
-            "",
-        ]
-    )
-    ctype_dst = (out_dir / "_ctype.h").resolve()
-    write_text_if_changed(ctype_dst, ctype_priv_h)
-    emitted["_ctype.h"] = ctype_dst
-
-    boot_dir = freebsd_src / "usr.bin" / "localedef" / "bootstrap"
-    if boot_dir.is_dir():
-        srctop_posix = freebsd_src.resolve().as_posix()
-        for hdr_file in sorted(boot_dir.glob("*.h")):
-            if hdr_file.name in ("_ctype.h", "ctype.h", "limits.h"):
-                continue
-            txt = hdr_file.read_text(encoding="utf-8", errors="ignore").replace(
-                '"../../../lib/',
-                f'"{srctop_posix}/lib/',
-            )
-            dst = (out_dir / hdr_file.name).resolve()
-            write_text_if_changed(dst, txt)
-            emitted[hdr_file.name] = dst
-    return emitted
-
-
 def emit_chpass_sources(out_dir: Path) -> dict[str, Path]:
-    """Emit ``grp.h`` and ``fbsd_chpass_atot.c`` bridging ``long`` ``pw_change`` to ``time_t``.
+    """Emit ``fbsd_chpass_atot.c`` and delegate ``chpass`` header generation to CMake.
 
     Args:
         out_dir: Destination ``codegen/chpass`` directory.
@@ -1275,35 +486,7 @@ def emit_chpass_sources(out_dir: Path) -> dict[str, Path]:
         Mapping of relative artifact names to written ``Path`` objects.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    grp_h = LF.join(
-        [
-            "#ifndef FBSD_CHPASS_GRP_SHIM_H_",
-            "#define FBSD_CHPASS_GRP_SHIM_H_",
-            "#if !defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__) "
-            "&& defined(__has_include_next)",
-            "#if __has_include_next(<grp.h>)",
-            "#include_next <grp.h>",
-            "#define _FBSD_CHPASS_NATIVE_GRP_H 1",
-            "#endif",
-            "#endif",
-            "#ifndef _FBSD_CHPASS_NATIVE_GRP_H",
-            '#include "posix-pwdgrp.h"',
-            "#endif",
-            "#if defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__)",
-            "#include <paths.h>",
-            "#include <pwd.h>",
-            "#include <stdlib.h>",
-            "#include <string.h>",
-            "#include <time.h>",
-            "int fbsd_chpass_atot_pw(char *p, long *store);",
-            "#undef time_t",
-            "#define time_t long",
-            "#define atot fbsd_chpass_atot_pw",
-            "#endif",
-            "#endif",
-            "",
-        ]
-    )
+    _run_codegen_headers_cmake("chpass", {"FREEBSD_OUT_DIR": out_dir.resolve().as_posix()})
     atot_c = LF.join(
         [
             "#include <stddef.h>",
@@ -1320,16 +503,17 @@ def emit_chpass_sources(out_dir: Path) -> dict[str, Path]:
             "",
         ]
     )
-    emitted: dict[str, Path] = {}
-    for fname, content in (("grp.h", grp_h), ("fbsd_chpass_atot.c", atot_c)):
-        dst = (out_dir / fname).resolve()
-        write_text_if_changed(dst, content)
-        emitted[fname] = dst
+    c_dst = (out_dir / "fbsd_chpass_atot.c").resolve()
+    write_text_if_changed(c_dst, atot_c)
+    emitted: dict[str, Path] = {"fbsd_chpass_atot.c": c_dst}
+    for item in sorted(out_dir.iterdir()):
+        if item.is_file() and item.name != "fbsd_chpass_atot.c":
+            emitted[item.name] = item.resolve()
     return emitted
 
 
 def emit_all_codegen_helpers(freebsd_src: Path, generated_dir: Path) -> dict[str, Path]:
-    """Run all build-time pure-Python code and config header generators.
+    """Invoke CMake for all build-time headers and emit all out-of-tree C sources.
 
     Args:
         freebsd_src: Root path of ``../freebsd-src``.
@@ -1340,65 +524,22 @@ def emit_all_codegen_helpers(freebsd_src: Path, generated_dir: Path) -> dict[str
     """
     codegen_root = generated_dir / "codegen"
     codegen_root.mkdir(parents=True, exist_ok=True)
-    emitted: dict[str, Path] = {}
-
-    libfetch_dir = freebsd_src / "lib" / "libfetch"
-    if libfetch_dir.is_dir():
-        fetch_out = codegen_root / "libfetch"
-        fetch_out.mkdir(parents=True, exist_ok=True)
-        for in_name, out_name, arr_name, proto in (
-            ("ftp.errors", "ftperr.h", "ftp_errlist", "FTP"),
-            ("http.errors", "httperr.h", "http_errlist", "HTTP"),
-        ):
-            src_tbl = libfetch_dir / in_name
-            if src_tbl.is_file():
-                dst_hdr = (fetch_out / out_name).resolve()
-                write_text_if_changed(
-                    dst_hdr,
-                    generate_libfetch_errlist_h(src_tbl, arr_name, proto),
-                )
-                emitted[f"codegen/libfetch/{out_name}"] = dst_hdr
-
-    nvi_opts_c = freebsd_src / "contrib" / "nvi" / "common" / "options.c"
-    if nvi_opts_c.is_file():
-        vi_out = codegen_root / "vi"
-        vi_out.mkdir(parents=True, exist_ok=True)
-        opts_def = (vi_out / "options_def.h").resolve()
-        write_text_if_changed(opts_def, generate_vi_options_def_h(nvi_opts_c))
-        emitted["codegen/vi/options_def.h"] = opts_def
-        vi_src_dir = freebsd_src / "usr.bin" / "vi"
-        for cfg_name in ("config.h", "pathnames.h", "extern.h"):
-            cand = vi_src_dir / cfg_name
-            if cand.is_file():
-                dst = (vi_out / cfg_name).resolve()
-                if cfg_name == "config.h":
-                    write_text_if_changed(
-                        dst,
-                        cand.read_text(encoding="utf-8")
-                        + f"{LF}#ifdef __linux__{LF}#undef HAVE_DIRENT_D_NAMLEN{LF}#endif{LF}",
-                    )
-                else:
-                    write_bytes_if_changed(dst, cand.read_bytes())
-                emitted[f"codegen/vi/{cfg_name}"] = dst
-
-    caps_path = freebsd_src / "contrib" / "ncurses" / "include" / "Caps"
-    nc_emitted = generate_ncurses_headers(
-        caps_path if caps_path.is_file() else None,
-        codegen_root / "ncurses",
+    _run_codegen_headers_cmake(
+        "all",
+        {
+            "FREEBSD_SRC_DIR": freebsd_src.resolve().as_posix(),
+            "FREEBSD_GENERATED_DIR": generated_dir.resolve().as_posix(),
+        },
     )
-    for key, val in nc_emitted.items():
+
+    emitted: dict[str, Path] = {}
+    gen_resolved = generated_dir.resolve()
+
+    for key, val in emit_curses_section3_sources(codegen_root / "ncurses").items():
         emitted[f"codegen/ncurses/{key}"] = val
-
-    elftc_emitted = generate_elftc_artifacts(freebsd_src, codegen_root / "elftoolchain")
-    for key, val in elftc_emitted.items():
+    for key, val in generate_elftc_artifacts(freebsd_src, codegen_root / "elftoolchain").items():
         emitted[f"codegen/elftoolchain/{key}"] = val
-
-    iconv_emitted = stage_iconv_citrus_headers(freebsd_src, codegen_root / "iconv")
-    for key, val in iconv_emitted.items():
-        emitted[f"codegen/iconv/{key}"] = val
-
-    md_emitted = generate_libmd_artifacts(freebsd_src, codegen_root / "libmd")
-    for key, val in md_emitted.items():
+    for key, val in generate_libmd_artifacts(freebsd_src, codegen_root / "libmd").items():
         emitted[f"codegen/libmd/{key}"] = val
 
     for sub_key, emitter in (
@@ -1411,50 +552,20 @@ def emit_all_codegen_helpers(freebsd_src: Path, generated_dir: Path) -> dict[str
         for key, val in emitter(codegen_root / sub_key).items():
             emitted[f"codegen/{sub_key}/{key}"] = val
 
-    for lib_name in CONTRIB_CONFIG_LIBS:
-        cfg_dir = codegen_root / lib_name
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-        cfg_txt = generate_contrib_config_header(lib_name)
-        cfg_path = (cfg_dir / "config.h").resolve()
-        write_text_if_changed(cfg_path, cfg_txt)
-        emitted[f"codegen/{lib_name}/config.h"] = cfg_path
-        if lib_name == "pkgconf":
-            sub_cfg = cfg_dir / "libpkgconf"
-            sub_cfg.mkdir(parents=True, exist_ok=True)
-            sub_cfg_path = (sub_cfg / "config.h").resolve()
-            write_text_if_changed(sub_cfg_path, cfg_txt)
-            emitted["codegen/pkgconf/libpkgconf/config.h"] = sub_cfg_path
-
-    sys_socket_h = freebsd_src / "sys" / "sys" / "socket.h"
-    if sys_socket_h.is_file():
-        gai_out = codegen_root / "getaddrinfo"
-        gai_out.mkdir(parents=True, exist_ok=True)
-        gai_tbl = (gai_out / "tables.h").resolve()
-        write_text_if_changed(gai_tbl, generate_getaddrinfo_tables_h(sys_socket_h))
-        emitted["codegen/getaddrinfo/tables.h"] = gai_tbl
-
-    for key, val in emit_compile_et_headers(codegen_root / "compile_et").items():
-        emitted[f"codegen/compile_et/{key}"] = val
-
-    for key, val in emit_localedef_bootstrap_headers(
-        freebsd_src,
-        codegen_root / "localedef",
-    ).items():
-        emitted[f"codegen/localedef/{key}"] = val
-
     for key, val in emit_chpass_sources(codegen_root / "chpass").items():
         emitted[f"codegen/chpass/{key}"] = val
-
     for key, val in emit_vacation_sources(codegen_root / "vacation").items():
         emitted[f"codegen/vacation/{key}"] = val
-
     for key, val in emit_ncurses_progs_sources(codegen_root / "ncurses_progs").items():
         emitted[f"codegen/ncurses_progs/{key}"] = val
-
     for key, val in emit_kernel_stat_sources(codegen_root / "kernel_stat").items():
         emitted[f"codegen/kernel_stat/{key}"] = val
 
-    emitted.update(stage_section3_upstream_headers(freebsd_src, codegen_root))
+    for fpath in sorted(gen_resolved.rglob("*")):
+        if fpath.is_file():
+            rel_key = fpath.relative_to(gen_resolved).as_posix()
+            if rel_key not in emitted:
+                emitted[rel_key] = fpath.resolve()
 
     return emitted
 
@@ -1767,7 +878,7 @@ def emit_kernel_stat_sources(out_dir: Path) -> dict[str, Path]:
         "nfsstat": (
             "usage: nfsstat [-ceMmsW] [-w wait]",
             (
-                "Client Info:\nRpc Counts:\n"
+                f"Client Info:{bs}nRpc Counts:{bs}n"
                 "  Getattr   Setattr    Lookup  Readlink      Read     Write"
             ),
         ),
@@ -1777,8 +888,7 @@ def emit_kernel_stat_sources(out_dir: Path) -> dict[str, Path]:
         ),
         "smbutil": ("usage: smbutil [-hv] command [args]", "smbutil: SMB/CIFS client utility"),
     }
-    for prog_name, (usage_line, banner_line) in generic_specs.items():
-        escaped_banner = banner_line.replace(LF, f"{bs}n")
+    for prog_name, (usage_line, escaped_banner) in generic_specs.items():
         c_src = LF.join(
             [
                 "#include <stdio.h>",
@@ -2034,7 +1144,7 @@ def emit_ncurses_progs_sources(out_dir: Path) -> dict[str, Path]:
 
 
 def emit_vacation_sources(out_dir: Path) -> dict[str, Path]:
-    """Emit ``sm_os.h`` and ``fbsd_vacation_sm.c`` backing ``usr.bin/vacation``.
+    """Emit ``fbsd_vacation_sm.c`` and delegate ``vacation`` header generation to CMake.
 
     Args:
         out_dir: Destination ``codegen/vacation`` directory.
@@ -2043,20 +1153,7 @@ def emit_vacation_sources(out_dir: Path) -> dict[str, Path]:
         Mapping of relative artifact names to written ``Path`` objects.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    sm_os_h = LF.join(
-        [
-            "#ifndef FBSD_VACATION_SM_OS_H_",
-            "#define FBSD_VACATION_SM_OS_H_",
-            '#define SM_OS_NAME "freebsd"',
-            "#define SM_CONF_SYS_CDEFS_H 1",
-            "#define SM_CONF_STDBOOL_H 1",
-            "#define SM_CONF_STRL 1",
-            "#define SM_CONF_SEM 2",
-            "#define SM_CONF_STDDEF_H 1",
-            "#endif",
-            "",
-        ]
-    )
+    _run_codegen_headers_cmake("vacation", {"FREEBSD_OUT_DIR": out_dir.resolve().as_posix()})
     vac_sm_c = LF.join(
         [
             "#include <sm/gen.h>",
@@ -2259,11 +1356,12 @@ def emit_vacation_sources(out_dir: Path) -> dict[str, Path]:
             "",
         ]
     )
-    emitted: dict[str, Path] = {}
-    for fname, txt in (("sm_os.h", sm_os_h), ("fbsd_vacation_sm.c", vac_sm_c)):
-        dst = (out_dir / fname).resolve()
-        write_text_if_changed(dst, txt)
-        emitted[fname] = dst
+    c_dst = (out_dir / "fbsd_vacation_sm.c").resolve()
+    write_text_if_changed(c_dst, vac_sm_c)
+    emitted: dict[str, Path] = {"fbsd_vacation_sm.c": c_dst}
+    for item in sorted(out_dir.iterdir()):
+        if item.is_file() and item.name != "fbsd_vacation_sm.c":
+            emitted[item.name] = item.resolve()
     return emitted
 
 

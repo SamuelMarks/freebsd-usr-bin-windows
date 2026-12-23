@@ -682,7 +682,7 @@ def test_windows_backslash_duplicate_source_filtering(
     chpass_dir.mkdir(parents=True)
     mandoc_dir.mkdir(parents=True)
     (chpass_dir / "Makefile").write_text(
-        f"PROG= chpass{NL}SRCS= chpass.c pw_scan.c{NL}LIBADD= pkgconf lzma{NL}",
+        f"PROG= chpass{NL}SRCS= chpass.c pw_scan.c{NL}LIBADD= pkgconf lzma{BS}",
         encoding="utf-8",
     )
     (mandoc_dir / "Makefile").write_text(

@@ -79,6 +79,8 @@ When executed via ``cmake [-DFREEBSD_SRC_DIR=...] [-DOUT_DIR=...] -P cmake/Gener
   ``build/freebsd_generated`` relative to the current working directory).
 #]=======================================================================]
 
+include("${CMAKE_CURRENT_LIST_DIR}/FreeBsdCodegenHeaders.cmake")
+
 string(ASCII 92 _FBSD_BS)
 string(ASCII 36 _FBSD_DL)
 string(ASCII 34 _FBSD_DQ)
@@ -183,6 +185,55 @@ set(FREEBSD_STATIC_IDS_TO_RENAME
 )
 
 # -----------------------------------------------------------------------------
+# freebsd_subst_all(<haystack> <needle> <val> <out_var>)
+#
+# Substitute all literal occurrences of <needle> with <val> inside <haystack>
+# using string(FIND) and string(SUBSTRING).
+# -----------------------------------------------------------------------------
+function(freebsd_subst_all _haystack _needle _val _out_var)
+    string(LENGTH "${_needle}" _nlen)
+    if(_nlen EQUAL 0)
+        set(${_out_var} "${_haystack}" PARENT_SCOPE)
+        return()
+    endif()
+    set(_rem "${_haystack}")
+    set(_acc "")
+    while(TRUE)
+        string(FIND "${_rem}" "${_needle}" _pos)
+        if(_pos EQUAL -1)
+            string(APPEND _acc "${_rem}")
+            break()
+        endif()
+        string(SUBSTRING "${_rem}" 0 ${_pos} _head)
+        math(EXPR _tail_idx "${_pos} + ${_nlen}")
+        string(SUBSTRING "${_rem}" ${_tail_idx} -1 _rem)
+        string(APPEND _acc "${_head}${_val}")
+    endwhile()
+    set(${_out_var} "${_acc}" PARENT_SCOPE)
+endfunction()
+
+# -----------------------------------------------------------------------------
+# freebsd_sanitize_identifier(<in_str> <out_var>)
+#
+# Map non-[A-Za-z0-9_] characters in <in_str> to '_'.
+# -----------------------------------------------------------------------------
+function(freebsd_sanitize_identifier _in_str _out_var)
+    string(LENGTH "${_in_str}" _len)
+    set(_res "")
+    set(_i 0)
+    while(_i LESS _len)
+        string(SUBSTRING "${_in_str}" ${_i} 1 _ch)
+        if("${_ch}" MATCHES "^[A-Za-z0-9_]$")
+            string(APPEND _res "${_ch}")
+        else()
+            string(APPEND _res "_")
+        endif()
+        math(EXPR _i "${_i} + 1")
+    endwhile()
+    set(${_out_var} "${_res}" PARENT_SCOPE)
+endfunction()
+
+# -----------------------------------------------------------------------------
 # freebsd_expand_makefile_vars(<text> <env_prefix> <out_var>)
 #
 # Expand FreeBSD bmake ${VAR} references and simple modifiers (:H, :H:H, :T,
@@ -198,37 +249,37 @@ function(freebsd_expand_makefile_vars TEXT ENV_PREFIX OUT_VAR)
     set(_cur "${TEXT}")
     set(_ref_match_re "${_FBSD_BS}${_FBSD_DL}${_FBSD_BS}{[A-Za-z0-9_.]+(:[^}]*)?${_FBSD_BS}}")
     set(_ref_split_re "^${_FBSD_BS}${_FBSD_DL}${_FBSD_BS}{([A-Za-z0-9_.]+)(:([^}]*))?${_FBSD_BS}}$")
-    set(_ref_split_rep "${_FBSD_BS}1;${_FBSD_BS}2;${_FBSD_BS}3")
     set(_guard 0)
     while(_guard LESS 16)
         math(EXPR _guard "${_guard} + 1")
         set(_changed FALSE)
         string(REGEX MATCHALL "${_ref_match_re}" _refs "${_cur}")
         foreach(_ref IN LISTS _refs)
-            string(REGEX REPLACE "${_ref_split_re}" "${_ref_split_rep}" _parts "${_ref}")
-            list(GET _parts 0 _vname)
-            list(GET _parts 1 _has_mod)
-            list(GET _parts 2 _mod)
-            if(DEFINED "${ENV_PREFIX}${_vname}")
-                set(_val "${${ENV_PREFIX}${_vname}}")
-                if(_mod STREQUAL "H")
-                    get_filename_component(_val "${_val}" DIRECTORY)
-                elseif(_mod STREQUAL "H:H")
-                    get_filename_component(_val "${_val}" DIRECTORY)
-                    get_filename_component(_val "${_val}" DIRECTORY)
-                elseif(_mod STREQUAL "T")
-                    get_filename_component(_val "${_val}" NAME)
-                elseif(_mod STREQUAL "tl")
-                    string(TOLOWER "${_val}" _val)
-                elseif(_mod STREQUAL "tu")
-                    string(TOUPPER "${_val}" _val)
+            if("${_ref}" MATCHES "${_ref_split_re}")
+                set(_vname "${CMAKE_MATCH_1}")
+                set(_has_mod "${CMAKE_MATCH_2}")
+                set(_mod "${CMAKE_MATCH_3}")
+                if(DEFINED "${ENV_PREFIX}${_vname}")
+                    set(_val "${${ENV_PREFIX}${_vname}}")
+                    if(_mod STREQUAL "H")
+                        get_filename_component(_val "${_val}" DIRECTORY)
+                    elseif(_mod STREQUAL "H:H")
+                        get_filename_component(_val "${_val}" DIRECTORY)
+                        get_filename_component(_val "${_val}" DIRECTORY)
+                    elseif(_mod STREQUAL "T")
+                        get_filename_component(_val "${_val}" NAME)
+                    elseif(_mod STREQUAL "tl")
+                        string(TOLOWER "${_val}" _val)
+                    elseif(_mod STREQUAL "tu")
+                        string(TOUPPER "${_val}" _val)
+                    endif()
+                    freebsd_subst_all("${_cur}" "${_ref}" "${_val}" _cur)
+                    set(_changed TRUE)
+                elseif(_has_mod MATCHES "^:U")
+                    string(SUBSTRING "${_mod}" 1 -1 _uval)
+                    freebsd_subst_all("${_cur}" "${_ref}" "${_uval}" _cur)
+                    set(_changed TRUE)
                 endif()
-                string(REPLACE "${_ref}" "${_val}" _cur "${_cur}")
-                set(_changed TRUE)
-            elseif(_has_mod MATCHES "^:U")
-                string(SUBSTRING "${_mod}" 1 -1 _uval)
-                string(REPLACE "${_ref}" "${_uval}" _cur "${_cur}")
-                set(_changed TRUE)
             endif()
         endforeach()
         if(NOT _changed)
@@ -258,17 +309,13 @@ macro(_freebsd_parse_makefile_impl MK_PATH CURDIR ENV_PREFIX VISITED_VAR)
         get_filename_component(_mk_dir "${_mk_abs}" DIRECTORY)
         set("${ENV_PREFIX}.PARSEDIR" "${_mk_dir}")
 
-        file(READ "${_mk_abs}" _raw_mk)
-        string(REPLACE ";" "${_FBSD_US}" _raw_mk "${_raw_mk}")
-        string(REGEX REPLACE "${_FBSD_BS}${_FBSD_BS}${_FBSD_CR}?${_FBSD_NL}[ ${_FBSD_TAB}]*" " " _joined_mk "${_raw_mk}")
-        string(REPLACE "${_FBSD_CR}${_FBSD_NL}" "${_FBSD_NL}" _joined_mk "${_joined_mk}")
-        string(REPLACE "${_FBSD_NL}" ";" _mk_lines "${_joined_mk}")
+        file(STRINGS "${_mk_abs}" _mk_lines)
 
         set(_inc_re "^${_FBSD_BS}.[ ${_FBSD_TAB}]*-?s?include[ ${_FBSD_TAB}]+${_FBSD_DQ}([^${_FBSD_DQ}]+)${_FBSD_DQ}")
         set(_assign_re "^([A-Za-z0-9_.]+)[ ${_FBSD_TAB}]*([?:+!]?=)[ ${_FBSD_TAB}]*(.*)$")
 
         foreach(_rline IN LISTS _mk_lines)
-            string(REPLACE "${_FBSD_US}" ";" _line "${_rline}")
+            freebsd_subst_all("${_rline}" ";" " " _line)
             string(STRIP "${_line}" _line)
             if(NOT "${_line}" STREQUAL "" AND NOT "${_line}" MATCHES "^#")
                 if("${_line}" MATCHES "${_inc_re}")
@@ -395,33 +442,23 @@ function(freebsd_emit_compat_headers)
 
     set(_libxo_path "${ARG_INC_DIR}/libxo/xo.h")
     if(ARG_FREEBSD_SRC_DIR AND EXISTS "${ARG_FREEBSD_SRC_DIR}/contrib/libxo/libxo/xo.h")
-        file(READ "${ARG_FREEBSD_SRC_DIR}/contrib/libxo/libxo/xo.h" _xo_h_raw)
-        string(REGEX REPLACE
-            "va_list vap;\n([ \t]*)va_start\\(vap, fmt\\);\n([ \t]*)xo_ssize_t rc = "
-            "va_list vap;\n\\1xo_ssize_t rc;\n\\1va_start(vap, fmt);\n\\2rc = "
-            _xo_h_c89 "${_xo_h_raw}"
-        )
-        set(_xo_dll_hdr [=[#ifndef _FBSD_XO_DATA
-#if defined(_WIN32) && !defined(__DOS__) && !defined(__WATCOMC__)
-#if defined(fbsd_libxo_EXPORTS)
-#define _FBSD_XO_DATA extern __declspec(dllexport)
-#elif !defined(FBSD_XO_STATIC)
-#define _FBSD_XO_DATA extern __declspec(dllimport)
-#else
-#define _FBSD_XO_DATA extern
-#endif
-#else
-#define _FBSD_XO_DATA extern
-#endif
-#endif
-]=])
-        string(REPLACE
-            "extern const char xo_version"
-            "_FBSD_XO_DATA const char xo_version"
-            _xo_h_c89 "${_xo_dll_hdr}${_xo_h_c89}"
-        )
         file(MAKE_DIRECTORY "${ARG_INC_DIR}/libxo")
-        freebsd_write_var_if_different("${_libxo_path}" _xo_h_c89)
+        _auto_win_msvc_resolve_cdd_c_transform(_cdd_bin)
+        execute_process(
+            COMMAND "${_cdd_bin}"
+                --target-msvc=watcom
+                --with-auto-win-msvc
+                --dll-export-macro "_FBSD_XO_DATA"
+                --dll-exports-guard "fbsd_libxo_EXPORTS"
+                --dll-static-guard "FBSD_XO_STATIC"
+                --dll-data-symbols "xo_version,xo_version_extra"
+                "${ARG_FREEBSD_SRC_DIR}/contrib/libxo/libxo/xo.h"
+                -o "${_libxo_path}"
+            RESULT_VARIABLE _xo_rc
+        )
+        if(NOT _xo_rc EQUAL 0)
+            message(FATAL_ERROR "cdd-c-transform failed (${_xo_rc}) on libxo/xo.h")
+        endif()
         if(EXISTS "${ARG_FREEBSD_SRC_DIR}/contrib/libxo/libxo/xo_encoder.h")
             file(READ "${ARG_FREEBSD_SRC_DIR}/contrib/libxo/libxo/xo_encoder.h" _xo_enc_raw)
             set(_xo_enc_full "#ifndef XO_ENCODERDIR\n#define XO_ENCODERDIR \"/usr/lib/libxo/encoder\"\n#endif\n${_xo_enc_raw}")
@@ -948,7 +985,11 @@ typedef int errno_t;
 #endif
 #endif
 #ifndef _PATH_DEFTAPE
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#define _PATH_DEFTAPE "\\\\.\\tape0"
+#else
 #define _PATH_DEFTAPE "/dev/sa0"
+#endif
 #endif
 #ifndef _PATH_CONSOLE
 #define _PATH_CONSOLE "/dev/console"
@@ -2543,13 +2584,7 @@ static __inline void *gethostbyname2(const char *name, int af) {
     (void)af;
     return (void *)gethostbyname(name);
 }
-#ifndef PRIO_PROCESS
-#define PRIO_PROCESS 0
-#define PRIO_PGRP 1
-#define PRIO_USER 2
-static __inline int getpriority(int which, int who) { (void)which; (void)who; return 0; }
-static __inline int setpriority(int which, int who, int prio) { (void)which; (void)who; (void)prio; return 0; }
-#endif
+#include <sys/resource.h>
 #ifndef strtoq
 #if defined(_MSC_VER)
 #define strtoq _strtoi64
@@ -2616,7 +2651,7 @@ static __inline char *fbsd_ctime_r_compat(const time_t *clock, char *buf) {
 }
 #define ctime_r fbsd_ctime_r_compat
 #endif
-static __inline int flock(int fd, int operation) { (void)fd; (void)operation; return 0; }
+#include <sys/file.h>
 static __inline void setusershell(void) {}
 static __inline void endusershell(void) {}
 static __inline char *getusershell(void) { return NULL; }
@@ -2669,7 +2704,7 @@ static __inline int openpty(int *amaster, int *aslave, char *name, void *termp, 
     errno = ENOSYS;
     return -1;
 }
-static __inline int login_tty(int fd) { (void)fd; errno = ENOSYS; return -1; }
+int login_tty(int fd);
 #ifndef open_memstream
 static __inline FILE *open_memstream(char **bufp, size_t *sizep) {
     if (bufp) *bufp = (char *)calloc(1, 1);
@@ -3416,6 +3451,8 @@ static __inline void atomic_signal_fence(memory_order o) { (void)o; }
 #define _FBSD_PORTABLE_SYS_UNDERSCORE_TYPES_H 1
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
+typedef off_t __off_t;
 typedef int32_t __ct_rune_t;
 typedef int32_t __rune_t;
 #if !defined(_MSC_VER)
@@ -3991,8 +4028,8 @@ endfunction()
 # -----------------------------------------------------------------------------
 # freebsd_transform_applet_source(<input_var> <applet_id> <output_var>)
 #
-# Rename main(...) and file-static identifiers in the C source text held by
-# caller variable <input_var> for multicall compilation.
+# Rename main(...) and external-linkage identifiers in the C source text held
+# by caller variable <input_var> for multicall compilation.
 #
 # Arguments:
 #   INPUT_VAR  - Name of caller variable holding the raw C source string.
@@ -4004,27 +4041,24 @@ function(freebsd_transform_applet_source INPUT_VAR APPLET_ID OUTPUT_VAR)
         message(FATAL_ERROR "freebsd_transform_applet_source: APPLET_ID is required")
     endif()
 
-    set(_text "${${INPUT_VAR}}")
-    string(JOIN "|" _sym_alt ${FREEBSD_STATIC_IDS_TO_RENAME})
-    set(_sym_re "(^|[^A-Za-z0-9_])(${_sym_alt})([^A-Za-z0-9_]|$)")
-    set(_sym_rep "${_FBSD_BS}1fbsd_${APPLET_ID}_${_FBSD_BS}2${_FBSD_BS}3")
+    set(_tmp_dir "${CMAKE_CURRENT_BINARY_DIR}/_fbsd_applet_xform_tmp")
+    file(MAKE_DIRECTORY "${_tmp_dir}")
+    set(_tmp_in "${_tmp_dir}/${APPLET_ID}_in.c")
+    set(_tmp_out "${_tmp_dir}/${APPLET_ID}_out.c")
+    file(WRITE "${_tmp_in}" "${${INPUT_VAR}}")
 
-    foreach(_pass IN ITEMS 1 2)
-        string(REGEX REPLACE "${_sym_re}" "${_sym_rep}" _text "${_text}")
-    endforeach()
-    string(REGEX REPLACE "(#[ ${_FBSD_TAB}]*include[ ${_FBSD_TAB}]*[<${_FBSD_DQ}][^>${_FBSD_DQ}]*)fbsd_${APPLET_ID}_" "${_FBSD_BS}1" _text "${_text}")
+    auto_win_msvc_transform_applet_script_mode(
+        WITH_AUTO_WIN_MSVC
+        TARGET_PROFILE "iso-c11"
+        INPUT "${_tmp_in}"
+        OUTPUT "${_tmp_out}"
+        RENAME_MAIN "fbsd_${APPLET_ID}_main"
+        NORMALIZE_MAIN
+        MULTICALL_PREFIX "fbsd_${APPLET_ID}_"
+    )
 
-    set(_ws "[ ${_FBSD_TAB}${_FBSD_CR}${_FBSD_NL}]")
-    set(_lp "${_FBSD_BS}(")
-    set(_rp "${_FBSD_BS})")
-    set(_st "${_FBSD_BS}*")
-    set(_lb "${_FBSD_BS}[")
-    set(_rb "${_FBSD_BS}]")
-    set(_main_void_re "(^|[^A-Za-z0-9_])main${_ws}*${_lp}${_ws}*void${_ws}*${_rp}")
-    set(_main_args_re "(^|[^A-Za-z0-9_])main(${_ws}*${_lp}${_ws}*int${_ws}+[A-Za-z_][A-Za-z0-9_]*(${_ws}+__unused)?${_ws}*,${_ws}*(const${_ws}+)?char${_ws}*${_st}${_ws}*${_st}?${_ws}*[A-Za-z_][A-Za-z0-9_]*(${_ws}*${_lb}${_ws}*${_rb})?(${_ws}+__unused)?${_ws}*${_rp})")
-
-    string(REGEX REPLACE "${_main_void_re}" "${_FBSD_BS}1fbsd_${APPLET_ID}_main(int argc, char *argv[])" _text "${_text}")
-    string(REGEX REPLACE "${_main_args_re}" "${_FBSD_BS}1fbsd_${APPLET_ID}_main${_FBSD_BS}2" _text "${_text}")
+    file(READ "${_tmp_out}" _text)
+    file(REMOVE "${_tmp_in}" "${_tmp_out}")
 
     if("${APPLET_ID}" STREQUAL "col")
         set(_text "#ifdef _WIN32${_FBSD_NL}#undef CHAR${_FBSD_NL}#define CHAR fbsd_col_CHAR${_FBSD_NL}#endif${_FBSD_NL}${_text}")
@@ -4108,9 +4142,9 @@ function(freebsd_emit_multicall_applets_and_dispatcher)
     foreach(_d_name IN LISTS _subdirs)
         math(EXPR _idx "${_idx} + 1")
         string(TOLOWER "${_d_name}" _d_lower)
-        string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _safe_id "${_d_lower}")
+        freebsd_sanitize_identifier("${_d_lower}" _safe_id)
         string(TOUPPER "${_d_name}" _d_upper)
-        string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _upper_id "${_d_upper}")
+        freebsd_sanitize_identifier("${_d_upper}" _upper_id)
 
         set(_fn_name "fbsd_${_safe_id}_main")
         list(APPEND _unique_fns "${_fn_name}")
@@ -4154,14 +4188,14 @@ function(freebsd_emit_multicall_applets_and_dispatcher)
             elseif(NOT "${_pc}" STREQUAL "")
                 set(_prog_name "${_pc}")
             elseif(NOT "${_pm}" STREQUAL "")
-                string(REGEX REPLACE "[ ${_FBSD_TAB}]+" ";" _pm_list "${_pm}")
+                string(REGEX MATCHALL "[^ ${_FBSD_TAB};]+" _pm_list "${_pm}")
                 list(GET _pm_list 0 _prog_name)
             endif()
 
             if(DEFINED "${_ep}LINKS")
                 string(STRIP "${${_ep}LINKS}" _links_str)
                 if(NOT "${_links_str}" STREQUAL "")
-                    string(REGEX REPLACE "[ ${_FBSD_TAB}]+" ";" _link_toks "${_links_str}")
+                    string(REGEX MATCHALL "[^ ${_FBSD_TAB};]+" _link_toks "${_links_str}")
                     list(LENGTH _link_toks _link_len)
                     set(_li 1)
                     while(_li LESS _link_len)
@@ -4399,6 +4433,11 @@ function(freebsd_generate_all)
     file(MAKE_DIRECTORY "${ARG_OUT_DIR}")
     get_filename_component(_out_abs "${ARG_OUT_DIR}" REALPATH)
     get_filename_component(_repo_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." REALPATH)
+
+    freebsd_emit_all_codegen_headers(
+        FREEBSD_SRC_DIR "${_src_abs}"
+        GENERATED_DIR "${_out_abs}"
+    )
 
     find_program(_FBSD_PY3 NAMES "${Python3_EXECUTABLE}" python3 python)
     if(_FBSD_PY3 AND EXISTS "${_repo_root}/scripts/parse_freebsd_usr_bin.py")

@@ -61,15 +61,19 @@ endif()
 
 get_filename_component(_FBSD_INTERNAL_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." REALPATH)
 if(NOT EXISTS "${_FBSD_CODEGEN_DIR}/ncurses/fbsd_curses.c" AND DEFINED FREEBSD_SRC_DIR AND EXISTS "${FREEBSD_SRC_DIR}")
+    include("${CMAKE_CURRENT_LIST_DIR}/GenerateFreeBsdHeaders.cmake")
+    if(NOT EXISTS "${_FBSD_GEN_BASE}/include/freebsd_compat_preinclude.h")
+        freebsd_emit_compat_headers(
+            INC_DIR "${_FBSD_GEN_BASE}/include"
+            FREEBSD_SRC_DIR "${FREEBSD_SRC_DIR}"
+        )
+    endif()
+    freebsd_emit_all_codegen_headers(
+        FREEBSD_SRC_DIR "${FREEBSD_SRC_DIR}"
+        GENERATED_DIR "${_FBSD_GEN_BASE}"
+    )
     find_program(_FBSD_S3_PY3 NAMES "${Python3_EXECUTABLE}" python3 python)
     if(_FBSD_S3_PY3 AND EXISTS "${_FBSD_INTERNAL_REPO_ROOT}/scripts/codegen_helpers.py")
-        include("${CMAKE_CURRENT_LIST_DIR}/GenerateFreeBsdHeaders.cmake")
-        if(NOT EXISTS "${_FBSD_GEN_BASE}/include/freebsd_compat_preinclude.h")
-            freebsd_emit_compat_headers(
-                INC_DIR "${_FBSD_GEN_BASE}/include"
-                FREEBSD_SRC_DIR "${FREEBSD_SRC_DIR}"
-            )
-        endif()
         execute_process(
             COMMAND "${_FBSD_S3_PY3}" -c
                 "import sys; from pathlib import Path; sys.path.insert(0, '${_FBSD_INTERNAL_REPO_ROOT}'); from scripts.codegen_helpers import emit_all_codegen_helpers; emit_all_codegen_helpers(Path('${FREEBSD_SRC_DIR}'), Path('${_FBSD_GEN_BASE}'))"
@@ -164,7 +168,7 @@ endif()
 # -----------------------------------------------------------------------------
 function(freebsd_add_section3_library _TARGET)
     set(options NO_GNU_SOURCE)
-    set(oneValueArgs OUTPUT_NAME)
+    set(oneValueArgs OUTPUT_NAME DLL_EXPORT_MACRO DLL_EXPORTS_GUARD DLL_STATIC_GUARD)
     set(multiValueArgs SOURCES INCLUDES PRIVATE_INCLUDES DEFINES LIBS DATA_EXPORTS PUBLIC_HEADERS)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
@@ -219,12 +223,26 @@ function(freebsd_add_section3_library _TARGET)
         if(NOT WIN32 AND NOT MSVC AND NOT FREEBSD_TARGET_DOS)
             set(_S3_XFORM_EXTRA_ARGS "--bsd-compat" "--passes=macros,gnu,c_lowering,msvc_port")
         endif()
+        set(_S3_DLL_XFORM_ARGS "")
+        if(ARG_DLL_EXPORT_MACRO AND ARG_DATA_EXPORTS)
+            list(APPEND _S3_DLL_XFORM_ARGS
+                DLL_EXPORT_MACRO "${ARG_DLL_EXPORT_MACRO}"
+                DLL_DATA_SYMBOLS ${ARG_DATA_EXPORTS}
+            )
+            if(ARG_DLL_EXPORTS_GUARD)
+                list(APPEND _S3_DLL_XFORM_ARGS DLL_EXPORTS_GUARD "${ARG_DLL_EXPORTS_GUARD}")
+            endif()
+            if(ARG_DLL_STATIC_GUARD)
+                list(APPEND _S3_DLL_XFORM_ARGS DLL_STATIC_GUARD "${ARG_DLL_STATIC_GUARD}")
+            endif()
+        endif()
         auto_win_msvc_transform_sources(
             OUTPUT_DIR "${_S3_XFORM_DIR}"
             OUTPUT_VAR _ACTIVE_S3_SRCS
             SOURCE_ROOT "${_S3_REAL_SRC_DIR}"
             TRANSFORM_HEADERS
             NO_GLOBAL_INCLUDE_DIRS
+            ${_S3_DLL_XFORM_ARGS}
             EXTRA_ARGS ${_S3_XFORM_EXTRA_ARGS}
             INCLUDE_DIRS ${_S3_REAL_INCLUDES} ${_S3_REAL_PRIV_INCLUDES}
             SOURCES ${_S3_REAL_RAW_SRCS}
@@ -859,6 +877,9 @@ if(EXISTS "${_XO_DIR}/libxo.c" AND EXISTS "${FREEBSD_SRC_DIR}/lib/libxo/libxo/xo
         SOURCES "${_XO_DIR}/libxo.c" "${_XO_DIR}/xo_encoder.c" "${_XO_DIR}/xo_syslog.c"
         INCLUDES "${_FBSD_GEN_BASE}/include/libxo" "${_XO_DIR}" "${FREEBSD_SRC_DIR}/lib/libxo" "${FREEBSD_SRC_DIR}/lib/libxo/libxo"
         DEFINES "dlfunc=dlsym" "__isthreaded=0"
+        DLL_EXPORT_MACRO "_FBSD_XO_DATA"
+        DLL_EXPORTS_GUARD "fbsd_libxo_EXPORTS"
+        DLL_STATIC_GUARD "FBSD_XO_STATIC"
         DATA_EXPORTS xo_version xo_version_extra
         PUBLIC_HEADERS "${_FBSD_GEN_BASE}/include/libxo/xo.h" "${_FBSD_GEN_BASE}/include/libxo/xo_encoder.h"
     )
@@ -1153,6 +1174,9 @@ if(EXISTS "${_FETCH_DIR}/fetch.c" AND EXISTS "${_FBSD_CODEGEN_DIR}/libfetch/ftpe
         INCLUDES "${_FBSD_CODEGEN_DIR}/libfetch" "${_FETCH_DIR}"
         DEFINES FTP_COMBINE_CWDS=1
         LIBS fbsd_libmd
+        DLL_EXPORT_MACRO "_FBSD_FETCH_DATA"
+        DLL_EXPORTS_GUARD "fbsd_libfetch_EXPORTS"
+        DLL_STATIC_GUARD "FBSD_FETCH_STATIC"
         DATA_EXPORTS fetchAuthMethod fetchLastErrCode fetchLastErrString fetchTimeout fetchRestartCalls fetchDebug
         PUBLIC_HEADERS "${_FETCH_PUB_HDR}"
     )
@@ -1187,6 +1211,9 @@ if(EXISTS "${_LDNS_DIR}/buffer.c" AND EXISTS "${_FBSD_CODEGEN_DIR}/ldns/ldns/con
         SOURCES ${_LDNS_SRCS}
         INCLUDES "${_FBSD_CODEGEN_DIR}/ldns" "${_FBSD_CODEGEN_DIR}/ldns/ldns" "${_LDNS_DIR}"
         DEFINES HAVE_CONFIG_H=1
+        DLL_EXPORT_MACRO "_FBSD_LDNS_DATA"
+        DLL_EXPORTS_GUARD "fbsd_libldns_EXPORTS"
+        DLL_STATIC_GUARD "FBSD_LDNS_STATIC"
         DATA_EXPORTS ldns_signing_algorithms ldns_error_str
                      ldns_algorithms ldns_cert_algorithms ldns_rr_classes ldns_rcodes
                      ldns_opcodes ldns_edns_flags ldns_output_format_nocomments
@@ -1342,6 +1369,9 @@ if(EXISTS "${_DPV_DIR}/dpv.c" AND EXISTS "${_FIGPAR_DIR}/figpar.h")
         INCLUDES ${_DPV_INC_DIRS}
         DEFINES DIALOG="dialog" XDIALOG="Xdialog"
         LIBS fbsd_libdialog fbsd_libfigpar fbsd_libutil fbsd_libcurses fbsd_libtinfow
+        DLL_EXPORT_MACRO "_FBSD_DPV_DATA"
+        DLL_EXPORTS_GUARD "fbsd_libdpv_EXPORTS"
+        DLL_STATIC_GUARD "FBSD_DPV_STATIC"
         DATA_EXPORTS dpv_overall_read dpv_interrupt dpv_abort
         PUBLIC_HEADERS "${_DPV_PUB_HDR}"
     )

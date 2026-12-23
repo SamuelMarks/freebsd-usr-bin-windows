@@ -6,7 +6,11 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from scripts.errors import ErrorCode, FreeBsdPortError
 from scripts.section3_shims import (
+    _emit_section3_headers_via_cmake,
     emit_curses_section3_sources,
     emit_libarchive_win32_sources,
     emit_libdialog_section3_sources,
@@ -141,3 +145,23 @@ def test_emit_all_section3_shims_and_compile(tmp_path: Path) -> None:
     )
     res = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
     assert res.returncode == 0
+
+    with pytest.raises(FreeBsdPortError) as exc_bad_grp:
+        _emit_section3_headers_via_cmake("unknown_group", tmp_path / "bad_s3", ())
+    assert exc_bad_grp.value.code is ErrorCode.CODEGEN_FAILURE
+
+
+def test_section3_headers_missing_cmake(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify ``_emit_section3_headers_via_cmake`` raises when ``cmake`` is missing.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        tmp_path: Pytest temporary directory fixture.
+    """
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(FreeBsdPortError) as exc_no_cmake:
+        _emit_section3_headers_via_cmake("libmp", tmp_path / "no_cmake", ("mp.h",))
+    assert exc_no_cmake.value.code is ErrorCode.CODEGEN_FAILURE

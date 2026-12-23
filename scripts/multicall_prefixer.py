@@ -1,145 +1,28 @@
-"""Multi-file C symbol isolation and multicall dispatcher generator.
+"""Multi-file C symbol isolation via CMake/``cdd-c`` and multicall dispatcher generator.
 
-Transforms single-file and multi-file FreeBSD ``usr.bin`` C utilities so they
-can be linked into a single ``freebsd-usr-bin`` multicall executable without
-duplicate symbol collisions across translation units:
-
-  - Scans all C sources belonging to a ``BinarySpec`` to discover utility-defined
-    external functions and file-scope global variables.
-  - Emits ``${FREEBSD_GEN_DIR}/applets/<id>_sym_prefix.h`` documenting the
-    remapped symbol table for inspection and standalone tooling.
-  - Rewrites ``main(...)`` to ``int fbsd_<id>_main(int argc, char *argv[])`` and
-    prefixes utility-internal symbols outside comments, string/char literals,
-    preprocessor ``#include`` directives, and ``.`` / ``->`` member accesses.
-  - Generates ``src/freebsd_multicall_main.c`` resetting ``optind = 1``,
-    ``optreset = 1`` (when available), and ``errno = 0`` prior to dispatch.
+Delegates out-of-tree C source and local header symbol isolation and ``_sym_prefix``
+header emission to ``cmake/FreeBsdCodegenHeaders.cmake`` (backed by
+``cdd-c-transform --multicall-prefix --multicall-rename-statics --rename-main``)
+and generates ``src/freebsd_multicall_main.c`` resetting ``optind = 1``,
+``optreset = 1`` (when available), and ``errno = 0`` prior to dispatch.
 """
 
 from __future__ import annotations
 
-import re
+import os
+import shutil
+import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from scripts.errors import ErrorCode, FreeBsdPortError, write_text_if_changed
+from scripts.errors import ErrorCode, FreeBsdPortError
 
 LF: str = chr(10)
-TAB: str = chr(9)
 BS: str = chr(92)
-DQ: str = chr(34)
-SQ: str = chr(39)
 
-C_KEYWORDS_AND_STD: frozenset[str] = frozenset(
-    {
-        "auto",
-        "bool",
-        "break",
-        "case",
-        "char",
-        "const",
-        "continue",
-        "default",
-        "do",
-        "double",
-        "else",
-        "enum",
-        "errno",
-        "extern",
-        "false",
-        "float",
-        "for",
-        "goto",
-        "if",
-        "inline",
-        "int",
-        "int8_t",
-        "int16_t",
-        "int32_t",
-        "int64_t",
-        "intmax_t",
-        "intptr_t",
-        "long",
-        "main",
-        "off_t",
-        "optarg",
-        "opterr",
-        "optind",
-        "optopt",
-        "optreset",
-        "pid_t",
-        "ptrdiff_t",
-        "register",
-        "restrict",
-        "return",
-        "short",
-        "signed",
-        "size_t",
-        "sizeof",
-        "ssize_t",
-        "static",
-        "stderr",
-        "stdin",
-        "stdout",
-        "struct",
-        "switch",
-        "time_t",
-        "true",
-        "typedef",
-        "uid_t",
-        "uint8_t",
-        "uint16_t",
-        "uint32_t",
-        "uint64_t",
-        "uintmax_t",
-        "uintptr_t",
-        "union",
-        "unsigned",
-        "va_list",
-        "void",
-        "volatile",
-        "wchar_t",
-        "while",
-        "FILE",
-        "NULL",
-    }
+CODEGEN_HEADERS_CMAKE: Path = (
+    Path(__file__).resolve().parent.parent / "cmake" / "FreeBsdCodegenHeaders.cmake"
 )
-
-COMMON_COLLISION_SYMBOLS: frozenset[str] = frozenset(
-    {
-        "usage",
-        "version",
-        "progname",
-        "vflag",
-        "qflag",
-        "fflag",
-        "nflag",
-        "rflag",
-        "sflag",
-        "dflag",
-        "cflag",
-        "iflag",
-        "lflag",
-        "pflag",
-        "tflag",
-        "wflag",
-        "xflag",
-        "debug",
-        "verbose",
-    }
-)
-
-SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_]")
-IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-FUNC_DEF_LINE_RE = re.compile(
-    f"^(?:[A-Za-z_][A-Za-z0-9_]*[ {TAB}*]+)+([A-Za-z_][A-Za-z0-9_]*)[ {TAB}]*[(][^;]*[{{][ {TAB}]*$"
-)
-GLOBAL_DEF_LINE_RE = re.compile(
-    f"^(?:(?:unsigned|signed|long|short|const|volatile|struct|enum)[ {TAB}]+)*"
-    f"[A-Za-z_][A-Za-z0-9_]*[ {TAB}*]+([A-Za-z_][A-Za-z0-9_]*)"
-    f"(?:{BS}[[^]]*{BS}])?[ {TAB}]*(?:=[^;]+)?;$"
-)
-MAIN_DEF_RE = re.compile(f"(?:int[ {TAB}]+)?main[ {TAB}{LF}]*[(]([^)]*)[)][ {TAB}{LF}]*[{{]")
 
 
 def sanitize_applet_id(name: str) -> str:
@@ -154,320 +37,87 @@ def sanitize_applet_id(name: str) -> str:
     Raises:
         FreeBsdPortError: If ``name`` produces an empty identifier.
     """
-    cleaned = SAFE_ID_RE.sub("_", name.strip().lower()).strip("_")
-    if not cleaned:
+    mapped = "".join(
+        ch if (ch.isascii() and (ch.isalnum() or ch == "_")) else "_" for ch in name.strip().lower()
+    ).strip("_")
+    if not mapped:
         raise FreeBsdPortError(
             ErrorCode.CODEGEN_FAILURE,
             f"Applet name cannot be sanitized to a C identifier: {name!r}",
         )
-    if cleaned[0].isdigit():
-        return f"app_{cleaned}"
-    return cleaned
-
-
-def _strip_comments_keep_lines(source_text: str) -> str:
-    """Replace C block and line comments with spaces while preserving newlines.
-
-    Args:
-        source_text: Raw C source code.
-
-    Returns:
-        Comment-stripped C text with identical line boundaries.
-    """
-    out: list[str] = []
-    idx = 0
-    length = len(source_text)
-    while idx < length:
-        ch = source_text[idx]
-        nxt = source_text[idx + 1] if idx + 1 < length else ""
-        if ch == "/" and nxt == "*":
-            out.append("  ")
-            idx += 2
-            while idx < length and not (
-                source_text[idx] == "*" and idx + 1 < length and source_text[idx + 1] == "/"
-            ):
-                out.append(LF if source_text[idx] == LF else " ")
-                idx += 1
-            if idx < length:
-                out.append("  ")
-                idx += 2
-        elif ch == "/" and nxt == "/":
-            while idx < length and source_text[idx] != LF:
-                out.append(" ")
-                idx += 1
-        elif ch in (DQ, SQ):
-            quote = ch
-            out.append(ch)
-            idx += 1
-            while idx < length and source_text[idx] != quote:
-                if source_text[idx] == BS and idx + 1 < length:
-                    out.append(source_text[idx : idx + 2])
-                    idx += 2
-                else:
-                    out.append(source_text[idx])
-                    idx += 1
-            if idx < length:
-                out.append(source_text[idx])
-                idx += 1
-        else:
-            out.append(ch)
-            idx += 1
-    return "".join(out)
-
-
-def discover_external_symbols(c_sources: Sequence[Path]) -> tuple[str, ...]:
-    """Scan C translation units to identify non-static file-scope definitions.
-
-    Args:
-        c_sources: Sequence of C source ``Path``s belonging to one utility.
-
-    Returns:
-        Sorted tuple of utility-defined external C symbol names.
-    """
-    discovered: set[str] = set(COMMON_COLLISION_SYMBOLS)
-    for src_path in [p for p in c_sources if p.is_file()]:
-        stripped_text = _strip_comments_keep_lines(
-            src_path.read_text(encoding="utf-8", errors="ignore")
-        )
-        brace_depth = 0
-        pending_sig = ""
-        for raw_line in stripped_text.splitlines():
-            line = raw_line.strip()
-            if brace_depth == 0 and line and not line.startswith("#"):
-                combined = f"{pending_sig} {line}".strip() if pending_sig else line
-                is_internal_linkage = combined.startswith(("static ", "extern ", "typedef "))
-                if not is_internal_linkage:
-                    fn_m = FUNC_DEF_LINE_RE.match(combined)
-                    if fn_m is not None:
-                        cand = fn_m.group(1)
-                        if cand not in C_KEYWORDS_AND_STD and not cand.startswith("fbsd_"):
-                            discovered.add(cand)
-                    gl_m = GLOBAL_DEF_LINE_RE.match(combined)
-                    if gl_m is not None:
-                        cand = gl_m.group(1)
-                        if cand not in C_KEYWORDS_AND_STD and not cand.startswith("fbsd_"):
-                            discovered.add(cand)
-                if ";" not in combined and "{" not in combined:
-                    pending_sig = combined
-                else:
-                    pending_sig = ""
-            else:
-                pending_sig = ""
-
-            for ch in raw_line:
-                if ch == "{":
-                    brace_depth += 1
-                elif ch == "}" and brace_depth > 0:
-                    brace_depth -= 1
-
-    return tuple(sorted(discovered - C_KEYWORDS_AND_STD))
-
-
-def emit_symbol_prefix_header(
-    applet_id: str,
-    symbols: Sequence[str],
-    out_dir: Path,
-) -> Path:
-    """Write ``<applet_id>_sym_prefix.h`` documenting isolated multicall symbols.
-
-    Args:
-        applet_id: Sanitized C identifier for the applet.
-        symbols: External symbol names isolated for this applet.
-        out_dir: Destination ``applets/`` directory.
-
-    Returns:
-        Resolved ``Path`` to the generated ``_sym_prefix.h`` file.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    guard = f"FBSD_{applet_id.upper()}_SYM_PREFIX_H_"
-    lines = [
-        f"/* Multicall symbol isolation table for {applet_id} */",
-        f"#ifndef {guard}",
-        f"#define {guard}",
-    ]
-    for sym in sorted(set(symbols)):
-        lines.append(f"/* {sym} -> fbsd_{applet_id}_{sym} */")
-    lines.extend(["#endif", ""])
-    hdr_path = (out_dir / f"{applet_id}_sym_prefix.h").resolve()
-    write_text_if_changed(hdr_path, LF.join(lines))
-    return hdr_path
-
-
-def _rewrite_identifiers_in_code_segment(
-    segment: str,
-    applet_id: str,
-    sym_set: frozenset[str],
-) -> str:
-    """Rename ``sym_set`` identifiers in a non-comment, non-literal C code slice.
-
-    Skips ``#include`` directives and struct/union member accesses (``.`` / ``->``).
-
-    Args:
-        segment: Raw C code slice containing no comments or string literals.
-        applet_id: Sanitized applet identifier prefix.
-        sym_set: Set of symbol names to prefix with ``fbsd_<applet_id>_``.
-
-    Returns:
-        Rewritten C code slice.
-    """
-    out: list[str] = []
-    last_end = 0
-    for match in IDENT_RE.finditer(segment):
-        ident = match.group(0)
-        start, end = match.span()
-        out.append(segment[last_end:start])
-        line_start = segment.rfind(LF, 0, start) + 1
-        line_end = segment.find(LF, start)
-        cur_line = segment[line_start:] if line_end == -1 else segment[line_start:line_end]
-        is_inc = cur_line.lstrip().startswith("#") and "include" in cur_line
-        prefix_slice = segment[:start].rstrip()
-        is_member = prefix_slice.endswith((".", "->"))
-        if ident in sym_set and not is_member and not is_inc:
-            out.append(f"fbsd_{applet_id}_{ident}")
-        else:
-            out.append(ident)
-        last_end = end
-    out.append(segment[last_end:])
-    return "".join(out)
-
-
-def rewrite_c_source_for_multicall(
-    source_text: str,
-    applet_id: str,
-    symbols: Sequence[str],
-    *,
-    rewrite_main: bool = True,
-) -> str:
-    """Transform a C source or local header file for collision-free multicall linkage.
-
-    Args:
-        source_text: Original C source code text.
-        applet_id: Sanitized applet identifier stem.
-        symbols: Utility-internal external/static collision symbols to prefix.
-        rewrite_main: Whether to rewrite ``main(...)`` to ``fbsd_<applet_id>_main``.
-
-    Returns:
-        Transformed C source text safe for linking into ``freebsd-usr-bin``.
-    """
-    sym_set = frozenset(symbols) - C_KEYWORDS_AND_STD
-    idx = 0
-    length = len(source_text)
-    pieces: list[str] = []
-
-    while idx < length:
-        ch = source_text[idx]
-        nxt = source_text[idx + 1] if idx + 1 < length else ""
-        if ch == "/" and nxt == "*":
-            end_c = source_text.find("*/", idx + 2)
-            stop = length if end_c == -1 else end_c + 2
-            pieces.append(source_text[idx:stop])
-            idx = stop
-        elif ch == "/" and nxt == "/":
-            end_l = source_text.find(LF, idx + 2)
-            stop = length if end_l == -1 else end_l
-            pieces.append(source_text[idx:stop])
-            idx = stop
-        elif ch in (DQ, SQ):
-            quote = ch
-            start_q = idx
-            idx += 1
-            while idx < length and source_text[idx] != quote:
-                idx += 2 if (source_text[idx] == BS and idx + 1 < length) else 1
-            if idx < length:
-                idx += 1
-            pieces.append(source_text[start_q:idx])
-        else:
-            code_start = idx
-            while idx < length:
-                c_cur = source_text[idx]
-                c_nxt = source_text[idx + 1] if idx + 1 < length else ""
-                if (c_cur == "/" and c_nxt in ("*", "/")) or c_cur in (DQ, SQ):
-                    break
-                idx += 1
-            pieces.append(
-                _rewrite_identifiers_in_code_segment(
-                    source_text[code_start:idx],
-                    applet_id,
-                    sym_set,
-                )
-            )
-
-    rewritten = "".join(pieces)
-    if rewrite_main:
-
-        def _replace_main(match: re.Match[str]) -> str:
-            """Rewrite matched ``main(...)`` signature to ``fbsd_<id>_main``.
-
-            Args:
-                match: Regex match object on ``main(...) {``.
-
-            Returns:
-                Standardized ``int fbsd_<applet_id>_main(...) {`` header.
-            """
-            params = match.group(1).strip()
-            if not params or params == "void":
-                return (
-                    f"int fbsd_{applet_id}_main(int fbsd_u_argc, char *fbsd_u_argv[]) "
-                    "{ (void)fbsd_u_argc; (void)fbsd_u_argv;"
-                )
-            return f"int fbsd_{applet_id}_main({params}) {{"
-
-        rewritten = MAIN_DEF_RE.sub(_replace_main, rewritten, count=1)
-
-    return rewritten
+    if mapped[0].isdigit():
+        return f"app_{mapped}"
+    return mapped
 
 
 def stage_multicall_applet(
     prog: str,
     c_sources: Sequence[Path],
     out_dir: Path,
+    *,
+    cmake_bin: str | None = None,
 ) -> tuple[Path, tuple[Path, ...]]:
-    """Stage all C files (and local headers) of ``prog`` for multicall compilation.
+    """Stage all C files (and local headers) of ``prog`` via CMake + ``cdd-c-transform``.
 
     Args:
         prog: Binary name (e.g. ``sed``, ``printf``).
         c_sources: Sequence of resolved ``.c`` files for ``prog``.
         out_dir: Destination ``applets/`` directory.
+        cmake_bin: Optional explicit ``cmake`` executable path.
 
     Returns:
         Tuple of ``(sym_prefix_header_path, staged_c_source_paths)``.
+
+    Raises:
+        FreeBsdPortError: If ``c_sources`` is empty, ``cmake`` is missing, or
+            the CMake/``cdd-c`` transform fails.
     """
+    valid_sources = [p.resolve() for p in c_sources if p.is_file()]
+    if not valid_sources:
+        raise FreeBsdPortError(
+            ErrorCode.SOURCE_TREE_NOT_FOUND,
+            f"No existing C sources provided for multicall applet {prog!r}",
+        )
+
+    resolved_cmake = cmake_bin if cmake_bin is not None else shutil.which("cmake")
+    if resolved_cmake is None:
+        raise FreeBsdPortError(
+            ErrorCode.CODEGEN_FAILURE,
+            "cmake executable not found on PATH for multicall applet staging",
+        )
+
     applet_id = sanitize_applet_id(prog)
     applet_dir = (out_dir / applet_id).resolve()
     applet_dir.mkdir(parents=True, exist_ok=True)
 
-    symbols = discover_external_symbols(c_sources)
-    hdr_path = emit_symbol_prefix_header(applet_id, symbols, applet_dir)
+    common_root = Path(os.path.commonpath([str(p.parent) for p in valid_sources])).resolve()
+    sources_arg = ";".join(p.as_posix() for p in valid_sources)
 
-    seen_dirs: set[Path] = set()
-    for c_file in c_sources:
-        if c_file.is_file() and c_file.parent.resolve() not in seen_dirs:
-            src_parent = c_file.parent.resolve()
-            seen_dirs.add(src_parent)
-            for local_hdr in sorted(src_parent.glob("*.h")):
-                hdr_text = local_hdr.read_text(encoding="utf-8", errors="ignore")
-                rewritten_hdr = rewrite_c_source_for_multicall(
-                    hdr_text,
-                    applet_id,
-                    symbols,
-                    rewrite_main=False,
-                )
-                write_text_if_changed((applet_dir / local_hdr.name).resolve(), rewritten_hdr)
-
-    staged_c: list[Path] = []
-    for idx, c_file in enumerate(c_sources):
-        raw_c = c_file.read_text(encoding="utf-8", errors="ignore")
-        rewritten_c = rewrite_c_source_for_multicall(
-            raw_c,
-            applet_id,
-            symbols,
-            rewrite_main=True,
+    res = subprocess.run(
+        [
+            resolved_cmake,
+            "-DFREEBSD_CODEGEN_ACTION=stage_multicall_applet",
+            f"-DFREEBSD_APPLET_ID={applet_id}",
+            f"-DFREEBSD_ROOT_DIR={common_root.as_posix()}",
+            f"-DFREEBSD_OUT_DIR={applet_dir.as_posix()}",
+            f"-DFREEBSD_SOURCES={sources_arg}",
+            "-P",
+            str(CODEGEN_HEADERS_CMAKE),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise FreeBsdPortError(
+            ErrorCode.CODEGEN_FAILURE,
+            f"CMake stage_multicall_applet failed for {prog!r}: {res.stderr.strip()}",
+            path=CODEGEN_HEADERS_CMAKE,
         )
-        dst_c = (applet_dir / f"{idx:02d}_{c_file.name}").resolve()
-        write_text_if_changed(dst_c, rewritten_c)
-        staged_c.append(dst_c)
 
-    return hdr_path, tuple(staged_c)
+    sym_hdr = (applet_dir / f"{applet_id}_sym_prefix.h").resolve()
+    staged_c = tuple((applet_dir / p.relative_to(common_root)).resolve() for p in valid_sources)
+    return sym_hdr, staged_c
 
 
 def generate_multicall_dispatcher_c(

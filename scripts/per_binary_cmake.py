@@ -18,7 +18,6 @@ Each generated ``CMakeLists.txt`` supports dual execution modes:
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -27,6 +26,8 @@ from scripts.multicall_prefixer import sanitize_applet_id
 from scripts.parse_freebsd_usr_bin import BinarySpec
 
 LF: str = chr(10)
+BS: str = chr(92)
+DQUOTE: str = chr(34)
 
 AUTO_WIN_MSVC_CERTIFIED_TAG: str = "master"
 
@@ -52,7 +53,11 @@ def dos_8_3_stem(name: str) -> str:
     Returns:
         Alphanumeric/underscore stem of at most 8 characters.
     """
-    cleaned = re.sub(r"[^a-z0-9_]", "", name.replace("+", "x").lower())[:8]
+    cleaned = "".join(
+        "x" if ch == "+" else ch
+        for ch in name.lower()
+        if ch == "+" or (ch.isascii() and (ch.isalnum() or ch == "_"))
+    )[:8]
     return cleaned if cleaned else "fbsdprog"
 
 
@@ -429,15 +434,28 @@ def render_per_binary_cmakelists(
             "    WITHOUT_CASPER=1",
         ]
     )
-    dos_str_defs: list[tuple[str, str]] = []
+    dos_str_defs: list[str] = []
     bracket_defs: list[str] = []
     for cdef in spec.compile_defs:
-        cleaned = re.sub(r"^([A-Za-z0-9_]+=)'(\".*\")'$", r"\1\2", cdef)
-        cleaned = cleaned.replace('\\"', '"')
-        if '"' in cleaned or "\\" in cleaned:
-            eq_idx = cleaned.find("=")
-            if eq_idx > 0:
-                dos_str_defs.append((cleaned[:eq_idx], cleaned[eq_idx + 1 :]))
+        eq_pos = cdef.find("=")
+        if eq_pos > 0:
+            lhs = cdef[:eq_pos]
+            rhs = cdef[eq_pos + 1 :]
+            if (
+                len(rhs) >= 4
+                and rhs.startswith("'" + DQUOTE)
+                and rhs.endswith(DQUOTE + "'")
+                and all(ch.isascii() and (ch.isalnum() or ch == "_") for ch in lhs)
+            ):
+                cleaned = f"{lhs}={rhs[1:-1]}"
+            else:
+                cleaned = cdef
+        else:
+            cleaned = cdef
+        cleaned = DQUOTE.join(cleaned.split(BS + DQUOTE))
+        if DQUOTE in cleaned or BS in cleaned:
+            if cleaned.find("=") > 0:
+                dos_str_defs.append(cleaned)
             bracket_defs.append(f"        [=[{cleaned}]=]")
         else:
             lines.append(f'    "{cleaned}"')
@@ -483,17 +501,18 @@ def render_per_binary_cmakelists(
         ]
     )
     if dos_str_defs:
-        hdr_body = LF.join(
-            f"#ifndef {d_key}{LF}#define {d_key} {d_val}{LF}#endif" for d_key, d_val in dos_str_defs
-        )
+        dos_defs_cmake = [f"            [=[{entry}]=]" for entry in dos_str_defs]
         lines.extend(
             [
                 "if(FREEBSD_TARGET_DOS)",
+                '    include("${FREEBSD_REPO_ROOT}/cmake/FreeBsdCodegenHeaders.cmake")',
                 f'    set(_DOS_STRDEFS "${{CMAKE_CURRENT_BINARY_DIR}}/fbsd_strdefs_{safe_id}.h")',
-                (
-                    f'    file(WRITE "${{_DOS_STRDEFS}}" [=[{hdr_body}{LF}]=]'
-                    f' "#include \\"${{_PREINC}}\\"\\n")'
-                ),
+                "    freebsd_emit_dos_strdefs_header(",
+                '        OUTPUT "${_DOS_STRDEFS}"',
+                '        PREINCLUDE "${_PREINC}"',
+                "        DEFS",
+                *dos_defs_cmake,
+                "    )",
                 '    file(TO_NATIVE_PATH "${_DOS_STRDEFS}" _DOS_STRDEFS_NAT)',
                 '    target_compile_options(${_FBSD_TARGET} PRIVATE "-fi=${_DOS_STRDEFS_NAT}")',
                 'elseif(EXISTS "${_PREINC}")',

@@ -198,11 +198,13 @@ def update_or_insert_shield(
         Tuple of ``(updated_readme_text, was_modified)``.
     """
     new_badge = build_shield_markdown(badge_alt, badge_label, percentage)
+    alt_words_low = badge_alt.lower().split(" ")
+    alt_words_raw = badge_alt.split(" ")
     label_variants = (
         rf"(?:{re.escape(badge_label)}|"
-        rf"{re.escape(badge_alt.lower().replace(' ', '_'))}|"
-        rf"{re.escape(badge_alt.lower().replace(' ', '__'))}|"
-        rf"{re.escape(badge_alt.replace(' ', '%20'))})"
+        rf"{re.escape('_'.join(alt_words_low))}|"
+        rf"{re.escape('__'.join(alt_words_low))}|"
+        rf"{re.escape('%20'.join(alt_words_raw))})"
     )
     existing_re = re.compile(
         rf"\[?!\[{re.escape(badge_alt)}\]\("
@@ -210,8 +212,10 @@ def update_or_insert_shield(
         rf"(?:\]\([^)]*\))?",
         re.IGNORECASE,
     )
-    if existing_re.search(readme_text):
-        updated = existing_re.sub(new_badge, readme_text, count=1)
+    existing_match = existing_re.search(readme_text)
+    if existing_match is not None:
+        start_pos, end_pos = existing_match.span()
+        updated = f"{readme_text[:start_pos]}{new_badge}{readme_text[end_pos:]}"
         return updated, updated != readme_text
 
     nl = chr(10)

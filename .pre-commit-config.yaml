@@ -46,6 +46,18 @@ repos:
         entry: 'Patch[H]unk'
         exclude: '^(\.pre-commit-config\.yaml|TODO_PLAN\.md)$'
 
+      - id: forbid-cmake-string-replace
+        name: Forbid string(REPLACE / REGEX REPLACE) and PATCH_COMMAND in CMake
+        language: pygrep
+        entry: '(?i)(string\s*\(\s*(REGEX\s+)?REPLACE|PATCH_COMMAND)'
+        files: '^(CMakeLists\.txt|cmake/.*\.cmake)$'
+
+      - id: forbid-python-string-replace
+        name: Forbid string/regex replace in Python scripts
+        language: pygrep
+        entry: '(\.replace\s*\(|re\.sub\s*\(|\.sub\s*\()'
+        files: '^scripts/.*\.py$'
+
       - id: ruff-check
         name: Ruff Linter (D, DOC, ANN, B, E, F, I, UP, W)
         entry: ruff check scripts tests
