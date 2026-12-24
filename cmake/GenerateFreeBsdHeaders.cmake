@@ -893,6 +893,9 @@ static __inline int fbsd_cpio_utimes(const char *n, struct __timeval t[2]) { (vo
 #define INPUT fbsd_join_INPUT
 #endif
 #endif
+#if defined(FBSD_FTP_BUILD) && !defined(__FreeBSD__) && !defined(__APPLE__) && defined(BSD4_4)
+#undef BSD4_4
+#endif
 #ifndef EHOSTDOWN
 #define EHOSTDOWN 64
 #endif
@@ -4433,6 +4436,18 @@ function(freebsd_generate_all)
     file(MAKE_DIRECTORY "${ARG_OUT_DIR}")
     get_filename_component(_out_abs "${ARG_OUT_DIR}" REALPATH)
     get_filename_component(_repo_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." REALPATH)
+
+    if(DEFINED AUTO_WIN_MSVC_DIR AND EXISTS "${AUTO_WIN_MSVC_DIR}")
+        set(ENV{AUTO_WIN_MSVC_DIR} "${AUTO_WIN_MSVC_DIR}")
+    elseif(DEFINED auto_win_msvc_SOURCE_DIR AND EXISTS "${auto_win_msvc_SOURCE_DIR}")
+        set(ENV{AUTO_WIN_MSVC_DIR} "${auto_win_msvc_SOURCE_DIR}")
+    endif()
+    if(COMMAND _auto_win_msvc_resolve_cdd_c_transform)
+        _auto_win_msvc_resolve_cdd_c_transform(_fbsd_host_cdd_bin)
+        if(NOT "${_fbsd_host_cdd_bin}" STREQUAL "")
+            set(ENV{CDD_C_TRANSFORM_EXECUTABLE} "${_fbsd_host_cdd_bin}")
+        endif()
+    endif()
 
     freebsd_emit_all_codegen_headers(
         FREEBSD_SRC_DIR "${_src_abs}"

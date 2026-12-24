@@ -81,11 +81,15 @@ def test_libfetch_and_vi_generators(tmp_path: Path) -> None:
     assert "#define O_OPTIONCOUNT 2" in opts_def
 
 
-def test_ncurses_elftc_iconv_config_and_def_generators(tmp_path: Path) -> None:
+def test_ncurses_elftc_iconv_config_and_def_generators(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify ncurses, elftoolchain, iconv, contrib ``config.h``, and ``.def`` emitters.
 
     Args:
         tmp_path: Pytest temporary directory fixture.
+        monkeypatch: Pytest environment monkeypatch fixture.
     """
     # 1. ncurses with Caps and without Caps
     caps_file = tmp_path / "Caps"
@@ -138,6 +142,22 @@ def test_ncurses_elftc_iconv_config_and_def_generators(tmp_path: Path) -> None:
     with pytest.raises(FreeBsdPortError) as exc_false_cmake:
         _run_codegen_headers_cmake("all", {}, cmake_bin=false_bin)
     assert exc_false_cmake.value.code is ErrorCode.CODEGEN_FAILURE
+
+    true_bin = shutil.which("true") or "/usr/bin/true"
+    monkeypatch.setenv("CDD_C_TRANSFORM_EXECUTABLE", "/tmp/fake-cdd-c-transform")
+    monkeypatch.setenv("AUTO_WIN_MSVC_DIR", "/tmp/fake-auto-win-msvc")
+    _run_codegen_headers_cmake("all", {}, cmake_bin=true_bin)
+    _run_codegen_headers_cmake(
+        "all",
+        {
+            "CDD_C_TRANSFORM_EXECUTABLE": "/tmp/explicit-cdd",
+            "AUTO_WIN_MSVC_DIR": "/tmp/explicit-awm",
+        },
+        cmake_bin=true_bin,
+    )
+    monkeypatch.delenv("CDD_C_TRANSFORM_EXECUTABLE", raising=False)
+    monkeypatch.delenv("AUTO_WIN_MSVC_DIR", raising=False)
+    _run_codegen_headers_cmake("all", {}, cmake_bin=true_bin)
 
     # 3. contrib config.h for all supported libs + error on unknown
     for lib_name in CONTRIB_CONFIG_LIBS:

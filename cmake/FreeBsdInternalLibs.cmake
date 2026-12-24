@@ -72,6 +72,17 @@ if(NOT EXISTS "${_FBSD_CODEGEN_DIR}/ncurses/fbsd_curses.c" AND DEFINED FREEBSD_S
         FREEBSD_SRC_DIR "${FREEBSD_SRC_DIR}"
         GENERATED_DIR "${_FBSD_GEN_BASE}"
     )
+    if(DEFINED AUTO_WIN_MSVC_DIR AND EXISTS "${AUTO_WIN_MSVC_DIR}")
+        set(ENV{AUTO_WIN_MSVC_DIR} "${AUTO_WIN_MSVC_DIR}")
+    elseif(DEFINED auto_win_msvc_SOURCE_DIR AND EXISTS "${auto_win_msvc_SOURCE_DIR}")
+        set(ENV{AUTO_WIN_MSVC_DIR} "${auto_win_msvc_SOURCE_DIR}")
+    endif()
+    if(COMMAND _auto_win_msvc_resolve_cdd_c_transform)
+        _auto_win_msvc_resolve_cdd_c_transform(_fbsd_s3_cdd_bin)
+        if(NOT "${_fbsd_s3_cdd_bin}" STREQUAL "")
+            set(ENV{CDD_C_TRANSFORM_EXECUTABLE} "${_fbsd_s3_cdd_bin}")
+        endif()
+    endif()
     find_program(_FBSD_S3_PY3 NAMES "${Python3_EXECUTABLE}" python3 python)
     if(_FBSD_S3_PY3 AND EXISTS "${_FBSD_INTERNAL_REPO_ROOT}/scripts/codegen_helpers.py")
         execute_process(

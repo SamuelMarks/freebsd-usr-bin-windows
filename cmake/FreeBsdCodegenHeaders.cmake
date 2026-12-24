@@ -21,6 +21,9 @@ if(NOT COMMAND auto_win_msvc_generate_autoconf_header)
     if(DEFINED AUTO_WIN_MSVC_DIR AND NOT "${AUTO_WIN_MSVC_DIR}" STREQUAL "")
         list(APPEND _fbsd_awm_candidates "${AUTO_WIN_MSVC_DIR}/cmake/AutoWinMsvcTransform.cmake")
     endif()
+    if(DEFINED ENV{AUTO_WIN_MSVC_DIR} AND NOT "$ENV{AUTO_WIN_MSVC_DIR}" STREQUAL "")
+        list(APPEND _fbsd_awm_candidates "$ENV{AUTO_WIN_MSVC_DIR}/cmake/AutoWinMsvcTransform.cmake")
+    endif()
     if(DEFINED auto_win_msvc_SOURCE_DIR AND NOT "${auto_win_msvc_SOURCE_DIR}" STREQUAL "")
         list(APPEND _fbsd_awm_candidates "${auto_win_msvc_SOURCE_DIR}/cmake/AutoWinMsvcTransform.cmake")
     endif()
@@ -41,8 +44,15 @@ if(NOT COMMAND auto_win_msvc_generate_autoconf_header)
     unset(_awm_cand)
 endif()
 
-# Seed CDD_C_TRANSFORM_EXECUTABLE from build_cdd_verify or sibling builds when
-# running in script mode (`cmake -P`) where CMAKE_BINARY_DIR is CWD.
+# Seed CDD_C_TRANSFORM_EXECUTABLE from ENV, build_cdd_verify, or sibling builds
+# when running in script mode (`cmake -P`) where CMAKE_BINARY_DIR is CWD.
+if((NOT DEFINED CDD_C_TRANSFORM_EXECUTABLE OR NOT EXISTS "${CDD_C_TRANSFORM_EXECUTABLE}")
+   AND DEFINED ENV{CDD_C_TRANSFORM_EXECUTABLE}
+   AND EXISTS "$ENV{CDD_C_TRANSFORM_EXECUTABLE}")
+    get_filename_component(_cdd_env_real "$ENV{CDD_C_TRANSFORM_EXECUTABLE}" REALPATH)
+    set(CDD_C_TRANSFORM_EXECUTABLE "${_cdd_env_real}")
+    unset(_cdd_env_real)
+endif()
 if(NOT DEFINED CDD_C_TRANSFORM_EXECUTABLE OR NOT EXISTS "${CDD_C_TRANSFORM_EXECUTABLE}")
     foreach(_cdd_cand
         "${CMAKE_CURRENT_LIST_DIR}/../build_cdd_verify/cdd-c-transform"
@@ -1136,6 +1146,10 @@ function(freebsd_emit_usr_bin_staged_headers)
         file(READ "${ARG_FREEBSD_SRC_DIR}/usr.bin/ftp/tnftp_config.h" _ftp_raw)
         set(_ftp_tail [=[
 #if !defined(__FreeBSD__) && !defined(__APPLE__)
+#ifdef HAVE_SYS_PARAM_H
+#include <sys/param.h>
+#endif
+#undef BSD4_4
 #undef HAVE_STRUCT_SOCKADDR_IN_SIN_LEN
 #endif
 ]=])

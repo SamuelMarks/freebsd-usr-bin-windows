@@ -82,8 +82,20 @@ def _run_codegen_headers_cmake(
     cmd = [resolved_cmake, f"-DFREEBSD_CODEGEN_ACTION={action}"]
     for key, val in defs.items():
         cmd.append(f"-D{key}={val}")
+    for env_key in ("CDD_C_TRANSFORM_EXECUTABLE", "AUTO_WIN_MSVC_DIR"):
+        if env_key not in defs:
+            env_val = os.environ.get(env_key, "")
+            if env_val:
+                cmd.append(f"-D{env_key}={env_val}")
     cmd.extend(["-P", str(CODEGEN_HEADERS_CMAKE)])
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    with tempfile.TemporaryDirectory() as tmp_cwd:
+        res = subprocess.run(
+            cmd,
+            cwd=tmp_cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     if res.returncode != 0:
         raise FreeBsdPortError(
             ErrorCode.CODEGEN_FAILURE,
