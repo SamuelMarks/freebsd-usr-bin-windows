@@ -53,7 +53,7 @@ if((NOT DEFINED CDD_C_TRANSFORM_EXECUTABLE OR NOT EXISTS "${CDD_C_TRANSFORM_EXEC
     set(CDD_C_TRANSFORM_EXECUTABLE "${_cdd_env_real}")
     unset(_cdd_env_real)
 endif()
-if(NOT DEFINED CDD_C_TRANSFORM_EXECUTABLE OR NOT EXISTS "${CDD_C_TRANSFORM_EXECUTABLE}")
+if(CMAKE_SCRIPT_MODE_FILE AND (NOT DEFINED CDD_C_TRANSFORM_EXECUTABLE OR NOT EXISTS "${CDD_C_TRANSFORM_EXECUTABLE}"))
     foreach(_cdd_cand
         "${CMAKE_CURRENT_LIST_DIR}/../build_cdd_verify/cdd-c-transform"
         "${CMAKE_CURRENT_LIST_DIR}/../build_cdd_verify/cdd-c-transform.exe"
