@@ -522,3 +522,61 @@ def test_repository_cmake_files_forbid_globals(tmp_path: Path) -> None:
     assert "test_upstream_immutability" in root_text
     assert "TRANSFORM_HEADERS" in root_text
     assert "TRANSFORM_HEADERS" in s3_text
+
+
+def test_repository_unpinned_master_and_zero_patch_invariants(tmp_path: Path) -> None:
+    """Verify unpinned ``master`` ``auto-win-msvc`` and zero C/patch/string-replace invariants.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    assert AUTO_WIN_MSVC_CERTIFIED_TAG == "master"
+
+    ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "repository: SamuelMarks/auto-win-msvc\n          ref: master" in ci_text
+    assert re.search(r"auto-win-msvc[\s\S]{0,80}\b[0-9a-f]{40}\b", ci_text) is None
+
+    sample_c = tmp_path / "sample_inv.c"
+    sample_c.write_text(f"int main(void) {{ return 0; }}{LF}", encoding="utf-8")
+    sample_spec = BinarySpec(
+        prog="sample_inv",
+        subdir="sample_inv",
+        tier=1,
+        is_cxx=False,
+        sources=(str(sample_c),),
+        yacc_sources=(),
+        lex_sources=(),
+        generated_headers=(),
+        include_dirs=(str(tmp_path),),
+        compile_defs=(),
+        raw_libs=(),
+        section3_targets=(),
+        links=(),
+        scripts=(),
+    )
+    generated_cm = generate_per_binary_cmake(sample_spec, repo_root, tmp_path, tmp_path / "gen")
+
+    cmake_replace_re = re.compile(r"string\s*\(\s*(?:REGEX\s+)?REPLACE\b", re.IGNORECASE)
+    cmake_targets = (
+        repo_root / "CMakeLists.txt",
+        repo_root / "CPackConfig.cmake",
+        repo_root / "CPackSourceConfig.cmake",
+        *sorted((repo_root / "cmake").glob("*.cmake")),
+        generated_cm,
+    )
+    for cm_path in cmake_targets:
+        cm_text = cm_path.read_text(encoding="utf-8")
+        assert cmake_replace_re.search(cm_text) is None, f"string(REPLACE) found in {cm_path}"
+
+    script_files = tuple(sorted((repo_root / "scripts").glob("*.py")))
+    assert len(script_files) > 0
+    for py_path in script_files:
+        py_text = py_path.read_text(encoding="utf-8")
+        assert ".replace(" not in py_text, f".replace() found in {py_path}"
+        assert "re.sub(" not in py_text, f"re.sub() found in {py_path}"
+
+    for ext in ("*.c", "*.h", "*.patch", "*.diff"):
+        for sub in ("cmake", "scripts", "tests", ".github"):
+            assert tuple((repo_root / sub).rglob(ext)) == ()
+        assert tuple(repo_root.glob(ext)) == ()
