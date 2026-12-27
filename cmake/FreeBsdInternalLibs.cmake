@@ -25,6 +25,12 @@ required by that single utility.
 
 include_guard(GLOBAL)
 
+if(DEFINED FREEBSD_SRC_DIR AND NOT "${FREEBSD_SRC_DIR}" STREQUAL "")
+    file(TO_CMAKE_PATH "${FREEBSD_SRC_DIR}" _fbsd_s3_src_cmake)
+    get_filename_component(FREEBSD_SRC_DIR "${_fbsd_s3_src_cmake}" ABSOLUTE)
+    unset(_fbsd_s3_src_cmake)
+endif()
+
 if(MSVC AND NOT CMAKE_HOST_WIN32 AND NOT CMAKE_NM)
     find_program(_FBSD_S3_HOST_NM
         NAMES llvm-nm x86_64-w64-mingw32-nm nm
@@ -414,8 +420,9 @@ EXPORTS
     endif()
     if(ARG_PUBLIC_HEADERS)
         foreach(_HDR IN LISTS ARG_PUBLIC_HEADERS)
-            if(EXISTS "${_HDR}")
-                install(FILES "${_HDR}"
+            file(TO_CMAKE_PATH "${_HDR}" _HDR_CMAKE)
+            if(EXISTS "${_HDR_CMAKE}")
+                install(FILES "${_HDR_CMAKE}"
                     DESTINATION include
                     COMPONENT sdk
                 )

@@ -1294,10 +1294,24 @@ static __inline int getosreldate(void) { return 1500000; }
 #endif
 #endif
 wchar_t *fbsd_fgetwln(FILE *stream, size_t *lenp);
+#if !defined(AUTO_WIN_MSVC_HAS_MB_WIDE_STDIO)
 #undef fgetwln
 #define fgetwln fbsd_fgetwln
+#endif
 int fbsd_wcwidth(wchar_t c);
 int fbsd_wcswidth(const wchar_t *pwcs, size_t n);
+#if defined(FBSD_GH_BC_BUILD) && defined(_WIN32)
+static __inline char *fbsd_gh_bc_strrchr(const char *s, int c) {
+    if (c == '\\' || c == '/') {
+        const char *s1 = (strrchr)(s, '/');
+        const char *s2 = (strrchr)(s, '\\');
+        return (char *)((s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2));
+    }
+    return (strrchr)(s, c);
+}
+#undef strrchr
+#define strrchr fbsd_gh_bc_strrchr
+#endif
 #if defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__)
 #ifndef _IN_PORT_T_DEFINED
 #define _IN_PORT_T_DEFINED
@@ -1318,7 +1332,7 @@ static __inline void fbsd_srandom_shim(unsigned int s) { srand(s); }
 #define wcwidth fbsd_wcwidth
 #undef wcswidth
 #define wcswidth fbsd_wcswidth
-#if defined(_MSC_VER) && !defined(__cplusplus)
+#if defined(_MSC_VER) && !defined(__cplusplus) && !defined(AUTO_WIN_MSVC_HAS_MB_WIDE_STDIO)
 #include <stdarg.h>
 #include <wchar.h>
 static __inline int fbsd_win32_wprintf(const wchar_t *fmt, ...) {
@@ -3731,12 +3745,51 @@ void iconvlist(int (*do_one)(unsigned int, const char * const *, void *), void *
 static wchar_t *g_fgetwln_buf = NULL;
 static size_t g_fgetwln_cap = 0;
 
+static wint_t fbsd_mb_fgetwc_compat(FILE *stream) {
+    int c0;
+    unsigned int b0;
+    if (stream == NULL) return WEOF;
+    c0 = fgetc(stream);
+    if (c0 == EOF) return WEOF;
+    b0 = (unsigned int)(unsigned char)c0;
+    if (b0 < 0x80U) return (wint_t)b0;
+    if (b0 >= 0xC2U && b0 <= 0xDFU) {
+        int c1 = fgetc(stream);
+        if (c1 != EOF) {
+            unsigned int b1 = (unsigned int)(unsigned char)c1;
+            if ((b1 & 0xC0U) == 0x80U) return (wint_t)(((b0 & 0x1FU) << 6) | (b1 & 0x3FU));
+            ungetc(c1, stream);
+        }
+        return (wint_t)b0;
+    }
+    if (b0 >= 0xE0U && b0 <= 0xEFU) {
+        int c1 = fgetc(stream);
+        if (c1 != EOF) {
+            unsigned int b1 = (unsigned int)(unsigned char)c1;
+            if ((b1 & 0xC0U) == 0x80U && !(b0 == 0xE0U && b1 < 0xA0U)) {
+                int c2 = fgetc(stream);
+                if (c2 != EOF) {
+                    unsigned int b2 = (unsigned int)(unsigned char)c2;
+                    if ((b2 & 0xC0U) == 0x80U) {
+                        return (wint_t)(((b0 & 0x0FU) << 12) | ((b1 & 0x3FU) << 6) | (b2 & 0x3FU));
+                    }
+                    ungetc(c2, stream);
+                }
+                return (wint_t)b0;
+            }
+            ungetc(c1, stream);
+        }
+        return (wint_t)b0;
+    }
+    return (wint_t)b0;
+}
+
 wchar_t *fbsd_fgetwln(FILE *stream, size_t *lenp) {
     size_t idx = 0;
     wint_t wc;
     if (lenp != NULL) *lenp = 0;
     if (stream == NULL) return NULL;
-    while ((wc = fgetwc(stream)) != WEOF) {
+    while ((wc = fbsd_mb_fgetwc_compat(stream)) != WEOF) {
         if (idx + 2 > g_fgetwln_cap) {
             size_t ncap = (g_fgetwln_cap == 0) ? 256 : (g_fgetwln_cap * 2);
             wchar_t *nbuf = (wchar_t *)realloc(g_fgetwln_buf, ncap * sizeof(wchar_t));
@@ -3748,6 +3801,12 @@ wchar_t *fbsd_fgetwln(FILE *stream, size_t *lenp) {
         if (wc == L'@_FBSD_BS@n') break;
     }
     if (idx == 0) return NULL;
+#if defined(_WIN32) || defined(__DOS__) || defined(__WATCOMC__)
+    if (idx >= 2 && g_fgetwln_buf[idx - 1] == L'@_FBSD_BS@n' && g_fgetwln_buf[idx - 2] == L'@_FBSD_BS@r') {
+        g_fgetwln_buf[idx - 2] = L'@_FBSD_BS@n';
+        idx--;
+    }
+#endif
     g_fgetwln_buf[idx] = L'@_FBSD_BS@0';
     if (lenp != NULL) *lenp = idx;
     return g_fgetwln_buf;

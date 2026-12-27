@@ -135,6 +135,19 @@ def render_per_binary_cmakelists(
             f'set(FREEBSD_SRC_DIR "{fbsd_posix}" CACHE PATH "Upstream freebsd-src root")',
             f'set(FREEBSD_GEN_DIR "{gen_posix}" CACHE PATH "Generated FreeBSD artifacts dir")',
             f'set(FREEBSD_GEN_INC "{gen_inc_posix}" CACHE PATH "Generated FreeBSD include dir")',
+            (
+                "foreach(_fbsd_pvar IN ITEMS "
+                "FREEBSD_REPO_ROOT FREEBSD_SRC_DIR FREEBSD_GEN_DIR FREEBSD_GEN_INC)"
+            ),
+            '    if(DEFINED ${_fbsd_pvar} AND NOT "${${_fbsd_pvar}}" STREQUAL "")',
+            '        file(TO_CMAKE_PATH "${${_fbsd_pvar}}" _fbsd_pnorm)',
+            '        get_filename_component(_fbsd_pabs "${_fbsd_pnorm}" ABSOLUTE)',
+            '        set(${_fbsd_pvar} "${_fbsd_pabs}" CACHE PATH "" FORCE)',
+            "    endif()",
+            "endforeach()",
+            "unset(_fbsd_pvar)",
+            "unset(_fbsd_pnorm)",
+            "unset(_fbsd_pabs)",
             "",
             "if(_FBSD_STANDALONE_BINARY)",
             '    option(BUILD_TESTING "Enable CTest smoke checks" ON)',
@@ -162,9 +175,21 @@ def render_per_binary_cmakelists(
             "            unset(_FBSD_AUTO_DETECTED_AWM CACHE)",
             "        endif()",
             (
-                "        if(FREEBSD_AUTO_WIN_MSVC_PREFER_LOCAL "
-                'AND "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC}" STREQUAL "")'
+                "        if(DEFINED FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC "
+                'AND NOT "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC}" STREQUAL "")'
             ),
+            (
+                '            file(TO_CMAKE_PATH "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC}" '
+                "_awm_pnorm)"
+            ),
+            '            get_filename_component(_awm_pabs "${_awm_pnorm}" ABSOLUTE)',
+            (
+                '            set(FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC "${_awm_pabs}" '
+                'CACHE PATH "" FORCE)'
+            ),
+            "            unset(_awm_pnorm)",
+            "            unset(_awm_pabs)",
+            "        elseif(FREEBSD_AUTO_WIN_MSVC_PREFER_LOCAL)",
             "            foreach(_awm_cand",
             '                "${FREEBSD_REPO_ROOT}/../auto-win-msvc"',
             '                "${FREEBSD_REPO_ROOT}/auto-win-msvc"',

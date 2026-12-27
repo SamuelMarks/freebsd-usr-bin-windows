@@ -58,7 +58,13 @@ endif()
 # -----------------------------------------------------------------------------
 # 2. Locate Upstream FreeBSD Source Tree (../freebsd-src or ./freebsd-src)
 # -----------------------------------------------------------------------------
-if(NOT DEFINED FREEBSD_SRC_DIR OR "${FREEBSD_SRC_DIR}" STREQUAL "")
+if(DEFINED FREEBSD_SRC_DIR AND NOT "${FREEBSD_SRC_DIR}" STREQUAL "")
+    file(TO_CMAKE_PATH "${FREEBSD_SRC_DIR}" _fbsd_src_cmake)
+    get_filename_component(_fbsd_src_abs "${_fbsd_src_cmake}" ABSOLUTE)
+    set(FREEBSD_SRC_DIR "${_fbsd_src_abs}" CACHE PATH "Path to upstream freebsd-src" FORCE)
+    unset(_fbsd_src_cmake)
+    unset(_fbsd_src_abs)
+else()
     set(_fbsd_candidates
         "${CMAKE_CURRENT_SOURCE_DIR}/../freebsd-src"
         "${CMAKE_CURRENT_SOURCE_DIR}/freebsd-src"
@@ -94,7 +100,13 @@ if(NOT FREEBSD_AUTO_WIN_MSVC_PREFER_LOCAL AND _FBSD_AUTO_DETECTED_AWM)
     unset(FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC)
     unset(_FBSD_AUTO_DETECTED_AWM CACHE)
 endif()
-if(FREEBSD_AUTO_WIN_MSVC_PREFER_LOCAL AND "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC}" STREQUAL "")
+if(DEFINED FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC AND NOT "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC}" STREQUAL "")
+    file(TO_CMAKE_PATH "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC}" _awm_src_cmake)
+    get_filename_component(_awm_src_abs "${_awm_src_cmake}" ABSOLUTE)
+    set(FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC "${_awm_src_abs}" CACHE PATH "Path to local auto-win-msvc" FORCE)
+    unset(_awm_src_cmake)
+    unset(_awm_src_abs)
+elseif(FREEBSD_AUTO_WIN_MSVC_PREFER_LOCAL)
     foreach(_awm_cand
         "${CMAKE_CURRENT_SOURCE_DIR}/../auto-win-msvc"
         "${CMAKE_CURRENT_SOURCE_DIR}/auto-win-msvc"

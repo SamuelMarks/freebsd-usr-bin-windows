@@ -1277,6 +1277,8 @@ def _parse_single_makefile_dir(
             extra_defs.append("FBSD_TIP_BUILD=1")
         if prog_name == "mail":
             extra_defs.append("FBSD_MAIL_BUILD=1")
+        if prog_name == "gh-bc":
+            extra_defs.append("FBSD_GH_BC_BUILD=1")
         if prog_name in ("nvi", "script", "rfcomm_sppd"):
             extra_defs.append("FBSD_NVI_BUILD=1")
         if prog_name in ("limits", "procstat"):
@@ -1571,13 +1573,35 @@ def audit_freebsd_usr_bin_binaries(
                 )
             )
 
-    # Deduplicate BinarySpec by prog, preferring dedicated usr.bin/<prog> directories
+    # Deduplicate BinarySpec by prog, preferring dedicated usr.bin/<prog> directories,
+    # and omit LINKS aliases that collide with another dedicated BinarySpec.prog (e.g. dc)
     by_prog: dict[str, BinarySpec] = {}
     for bspec in raw_binaries:
         existing = by_prog.get(bspec.prog)
         if existing is None or bspec.subdir == bspec.prog:
             by_prog[bspec.prog] = bspec
-    dedup_binaries = [by_prog[k] for k in sorted(by_prog)]
+    dedup_binaries: list[BinarySpec] = []
+    for k in sorted(by_prog):
+        item = by_prog[k]
+        non_colliding_links = tuple(lnk for lnk in item.links if lnk not in by_prog)
+        if non_colliding_links != item.links:
+            item = BinarySpec(
+                prog=item.prog,
+                subdir=item.subdir,
+                tier=item.tier,
+                is_cxx=item.is_cxx,
+                sources=item.sources,
+                yacc_sources=item.yacc_sources,
+                lex_sources=item.lex_sources,
+                generated_headers=item.generated_headers,
+                include_dirs=item.include_dirs,
+                compile_defs=item.compile_defs,
+                raw_libs=item.raw_libs,
+                section3_targets=item.section3_targets,
+                links=non_colliding_links,
+                scripts=item.scripts,
+            )
+        dedup_binaries.append(item)
 
     return top_mks, utility_specs, dedup_binaries
 

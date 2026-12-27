@@ -536,6 +536,17 @@ def test_repository_unpinned_master_and_zero_patch_invariants(tmp_path: Path) ->
     ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "repository: SamuelMarks/auto-win-msvc\n          ref: master" in ci_text
     assert re.search(r"auto-win-msvc[\s\S]{0,80}\b[0-9a-f]{40}\b", ci_text) is None
+    assert '-DFREEBSD_SRC_DIR:PATH="%CD%/freebsd-src"' in ci_text
+    assert '-DFETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC:PATH="%CD%/auto-win-msvc"' in ci_text
+    assert 'build\\bin\\printf.exe "win-%%s"' in ci_text
+    assert 'build\\bin\\printf.exe "win-%s"' not in ci_text
+    assert "if errorlevel 1 exit /b 1" in ci_text
+
+    root_cm_text = (repo_root / "CMakeLists.txt").read_text(encoding="utf-8")
+    s3_cm_text = (repo_root / "cmake" / "FreeBsdInternalLibs.cmake").read_text(encoding="utf-8")
+    assert 'file(TO_CMAKE_PATH "${FREEBSD_SRC_DIR}"' in root_cm_text
+    assert 'file(TO_CMAKE_PATH "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC}"' in root_cm_text
+    assert 'file(TO_CMAKE_PATH "${_HDR}" _HDR_CMAKE)' in s3_cm_text
 
     sample_c = tmp_path / "sample_inv.c"
     sample_c.write_text(f"int main(void) {{ return 0; }}{LF}", encoding="utf-8")
